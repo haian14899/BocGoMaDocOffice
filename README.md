@@ -1,10 +1,11 @@
 # Bóc Gỡ Mã Độc Office (Word / Excel / PowerPoint)
 
 Công cụ hỗ trợ **quét, bóc tách và làm sạch mã độc Macro** trong các tệp Microsoft Office (`.docm`, `.dotm`, `.xlsm`, `.xltm`, `.pptm`, `.potm`) trên Windows, giúp loại bỏ triệt để VBA Macro, Shellcode, `customUI`, `activeX`, `MACROBUTTON` và ngăn chặn chuỗi lây nhiễm qua `Normal.dotm` mà vẫn giữ nguyên nội dung văn bản gốc.
+## Trong lúc bóc tách cả nghìn file
+Nếu thời gian chờ quá lâu, và bạn có chút hứng thú với văn học thì nên ghé qua trang: https://benkiacaudinhcong.lovestoblog.com/ để đọc blog 
 
 ## Cấu trúc dự án
 
-- `boc_tach_ma_doc_word_v10.ps1`: Mã nguồn PowerShell (v10) tích hợp giao diện WPF và tiến trình Worker chạy ngầm, hỗ trợ đóng gói sang `.exe` qua PS2EXE.
 - `BocTachMaDocWord.exe`: Tệp thực thi Windows đã được đóng gói sẵn để chạy trực tiếp.
 - `icon.ico`: Biểu tượng ứng dụng.
 
