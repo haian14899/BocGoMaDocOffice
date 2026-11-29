@@ -1,0 +1,641 @@
+﻿# ============================================================
+# Cong cu Boc tach & Lam sach Ma doc Macro trong File Office (v10 - PS2EXE Ready)
+# Ho tro chay truc tiep (.ps1) va dong goi thanh (.exe) qua PS2EXE
+# ============================================================
+param([switch]$Worker, [string]$JobsFile = "", [string]$LogFile = "")
+
+$script:SelfPath = $PSCommandPath;
+if (-not $script:SelfPath) { $script:SelfPath = $MyInvocation.MyCommand.Path; }
+$script:HostExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName;
+$script:IsCompiledExe = ($script:HostExe -and ($script:HostExe -notmatch '(?i)\\(powershell|pwsh|powershell_ise)\.exe$'));
+
+$NL = [Environment]::NewLine;
+Add-Type -AssemblyName System.IO.Compression;
+Add-Type -AssemblyName System.IO.Compression.FileSystem;
+
+function Get-XmlDoc($text) {
+    $xd = New-Object System.Xml.XmlDocument;
+    $xd.PreserveWhitespace = $true;
+    $xd.LoadXml($text);
+    return $xd;
+}
+
+function Remove-MacroFields($xml) {
+    $changed = $false;
+    while ($true) {
+        $m = [regex]::Match($xml, '(?s)<w:fldChar[^>]*w:fldCharType="begin"[^>]*/>.*?<w:fldChar[^>]*w:fldCharType="end"[^>]*/>');
+        if (-not $m.Success) { break; }
+        if ($m.Value -match 'MACROBUTTON') {
+            $xml = $xml.Remove($m.Index, $m.Length);
+            $changed = $true;
+        } else {
+            $xml = $xml.Substring(0, $m.Index) + "`0MACROKEEP`0" + $m.Value + $xml.Substring($m.Index + $m.Length);
+        }
+        if ($xml -match "`0MACROKEEP`0") { break; }
+    }
+    $xml = $xml.Replace("`0MACROKEEP`0", "");
+    $new = [regex]::Replace($xml, '(?s)<w:fldSimple[^>]*instr="[^"]*MACROBUTTON[^"]*"[^>]*>.*?</w:fldSimple>', '');
+    $new = [regex]::Replace($new, '(?s)<w:fldSimple[^>]*>.*?MACROBUTTON.*?</w:fldSimple>', '');
+    $new = [regex]::Replace($new, '(?s)<w:instrText[^>]*>[^<]*MACROBUTTON[^<]*</w:instrText>', '');
+    $new = [regex]::Replace($new, '(?s)<w:docPartObj[^>]*>.*?</w:docPartObj>', '');
+    if ($new -ne $xml) { $changed = $true; }
+    return @{ Xml = $new; Changed = $changed };
+}
+
+function Clean-ProcessedDocx($docxPath) {
+    $fs = [System.IO.File]::Open($docxPath, 'Open', 'ReadWrite');
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fs, 'Update');
+        try {
+            $entries = @($zip.Entries);
+            foreach ($e in $entries) {
+                if ($e.FullName -match '^word/[^/]+\.xml$') {
+                    $sr = New-Object System.IO.StreamReader($e.Open());
+                    $xml = $sr.ReadToEnd();
+                    $sr.Close();
+                    $orig = $xml;
+                    $r = Remove-MacroFields $xml;
+                    $xml = $r.Xml;
+                    if ($e.FullName -eq 'word/settings.xml') {
+                        $xml = [regex]::Replace($xml, '(?s)<w:attachedTemplate[^>]*/>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<w:attachedTemplate[^>]*>.*?</w:attachedTemplate>', '');
+                    }
+                    if ($xml -ne $orig) {
+                        $name = $e.FullName;
+                        $e.Delete();
+                        $ne = $zip.CreateEntry($name);
+                        $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
+                        $sw.Write($xml);
+                        $sw.Close();
+                    }
+                }
+            }
+
+            $toDeleteNames = @();
+            foreach ($e in @($zip.Entries)) {
+                if ($e.FullName -match 'customUI|vbaProject|vbaData|activeX') {
+                    $toDeleteNames += $e.FullName;
+                }
+            }
+
+            foreach ($e in @($zip.Entries)) {
+                if ($e.FullName -match '\.rels$') {
+                    $sr = New-Object System.IO.StreamReader($e.Open());
+                    $xml = $sr.ReadToEnd();
+                    $sr.Close();
+                    $orig = $xml;
+                    try {
+                        $xd = Get-XmlDoc $xml;
+                        $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
+                        $ns.AddNamespace("r", "http://schemas.openxmlformats.org/package/2006/relationships");
+                        $toRemove = @();
+                        foreach ($rel in $xd.SelectNodes("//r:Relationship", $ns)) {
+                            $t = $rel.GetAttribute("Target");
+                            $ty = $rel.GetAttribute("Type");
+                            foreach ($d in $toDeleteNames) {
+                                $base = [IO.Path]::GetFileName($d);
+                                if ($t -match [regex]::Escape($base) -or $ty -match 'customUI|vba|activeX') {
+                                    $toRemove += $rel;
+                                    break;
+                                }
+                            }
+                        }
+                        foreach ($rel in $toRemove) {
+                            $rel.ParentNode.RemoveChild($rel) | Out-Null;
+                        }
+                        if ($toRemove.Count -gt 0) { $xml = $xd.OuterXml; }
+                    } catch {}
+                    if ($xml -ne $orig) {
+                        $name = $e.FullName;
+                        $e.Delete();
+                        $ne = $zip.CreateEntry($name);
+                        $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
+                        $sw.Write($xml);
+                        $sw.Close();
+                    }
+                }
+            }
+
+            $ct = $zip.Entries | Where-Object { $_.FullName -eq '[Content_Types].xml' } | Select-Object -First 1;
+            if ($ct -and $toDeleteNames.Count -gt 0) {
+                $sr = New-Object System.IO.StreamReader($ct.Open());
+                $xml = $sr.ReadToEnd();
+                $sr.Close();
+                $orig = $xml;
+                try {
+                    $xd = Get-XmlDoc $xml;
+                    $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
+                    $ns.AddNamespace("c", "http://schemas.openxmlformats.org/package/2006/content-types");
+                    $toRemove = @();
+                    foreach ($o in $xd.SelectNodes("//c:Override", $ns)) {
+                        $pn = $o.GetAttribute("PartName");
+                        foreach ($d in $toDeleteNames) {
+                            if ($pn -match [regex]::Escape([IO.Path]::GetFileName($d)) -or $pn -match 'customUI|vba|activeX') {
+                                $toRemove += $o;
+                                break;
+                            }
+                        }
+                    }
+                    foreach ($o in $toRemove) {
+                        $o.ParentNode.RemoveChild($o) | Out-Null;
+                    }
+                    if ($toRemove.Count -gt 0) { $xml = $xd.OuterXml; }
+                } catch {}
+                if ($xml -ne $orig) {
+                    $ct.Delete();
+                    $ne = $zip.CreateEntry('[Content_Types].xml');
+                    $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
+                    $sw.Write($xml);
+                    $sw.Close();
+                }
+            }
+
+            foreach ($d in $toDeleteNames) {
+                $e = $zip.Entries | Where-Object { $_.FullName -eq $d } | Select-Object -First 1;
+                if ($e) { $e.Delete(); }
+            }
+        } finally {
+            $zip.Dispose();
+        }
+    } finally {
+        $fs.Close();
+    }
+
+    try {
+        $t = [System.IO.Compression.ZipFile]::OpenRead($docxPath);
+        $hasDoc = ($t.Entries | Where-Object { $_.FullName -eq 'word/document.xml' });
+        $t.Dispose();
+        if (-not $hasDoc) { throw "Thieu word/document.xml"; }
+    } catch {
+        throw;
+    }
+}
+
+# ============================================================
+# TIEN TRINH WORKER CHAY NGAM
+# ============================================================
+if ($Worker) {
+    $jobs = @(Get-Content -Raw -Encoding UTF8 $JobsFile | ConvertFrom-Json);
+    $word = $null; $excel = $null; $ppt = $null;
+    try { $word = New-Object -ComObject Word.Application; } catch {}
+    if ($word) {
+        $word.Visible = $false;
+        $word.DisplayAlerts = 0;
+        try { $word.AutomationSecurity = 3; } catch {}
+        try { $word.ScreenUpdating = $false; } catch {}
+        try { $word.Options.UpdateLinksAtOpen = $false; } catch {}
+        try { $word.Options.SavePropertiesPrompt = $false; } catch {}
+        try { $word.Options.ConfirmConversions = $false; } catch {}
+    }
+    try { $excel = New-Object -ComObject Excel.Application; } catch {}
+    if ($excel) {
+        $excel.Visible = $false;
+        $excel.DisplayAlerts = $false;
+        try { $excel.AutomationSecurity = 3; } catch {}
+        try { $excel.ScreenUpdating = $false; } catch {}
+    }
+    try { $ppt = New-Object -ComObject PowerPoint.Application; } catch {}
+
+    foreach ($j in $jobs) {
+        try {
+            $dir = Split-Path $j.Dst -Parent;
+            if ($dir -and -not (Test-Path $dir)) {
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null;
+            }
+            $ext = [IO.Path]::GetExtension($j.Src).ToLower();
+            if ($ext -eq ".xlsm" -or $ext -eq ".xltm") {
+                $wb = $excel.Workbooks.Open($j.Src, $false, $true);
+                $wb.SaveAs($j.Dst, 51);
+                $wb.Close($false);
+            } elseif ($ext -eq ".pptm" -or $ext -eq ".potm") {
+                $pres = $ppt.Presentations.Open($j.Src, $true, $true, $false);
+                $pres.SaveAs($j.Dst, 24);
+                $pres.Close();
+            } else {
+                $doc = $word.Documents.Open($j.Src, $false, $true, $false);
+                $doc.SaveAs2($j.Dst, 12);
+                $doc.Close($false);
+                Clean-ProcessedDocx $j.Dst;
+            }
+            Add-Content -Encoding UTF8 $LogFile ("OK|" + $j.Src);
+        } catch {
+            Add-Content -Encoding UTF8 $LogFile ("LOI|" + $j.Src + " :: " + $_.Exception.Message);
+            try {
+                if ($word) {
+                    foreach ($d in @($word.Documents)) {
+                        try { $d.Close($false); } catch {}
+                    }
+                }
+            } catch {}
+        }
+    }
+    try { if ($word) { $word.Quit(); } } catch {}
+    try { if ($excel) { $excel.Quit(); } } catch {}
+    try { if ($ppt) { $ppt.Quit(); } } catch {}
+    Add-Content -Encoding UTF8 $LogFile "DONE|";
+    exit;
+}
+
+# ============================================================
+# GIAO DIEN CHINH WPF (THUAN ASCII TRONG XAML DE CHONG LOI PARSER)
+# ============================================================
+Add-Type -AssemblyName PresentationFramework;
+Add-Type -AssemblyName PresentationCore;
+Add-Type -AssemblyName WindowsBase;
+Add-Type -AssemblyName System.Windows.Forms;
+
+$Xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Word Malware Extractor" Height="770" Width="1020" WindowStartupLocation="CenterScreen" ResizeMode="CanResize" MinWidth="920" MinHeight="680" Background="#F1F5F9" FontFamily="Segoe UI">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="14,9"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Padding" Value="12,10"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Background" Value="#F8FAFC"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="{TemplateBinding Padding}">
+              <ScrollViewer x:Name="PART_ContentHost"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Padding" Value="10,8"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Background" Value="#F8FAFC"/>
+      <Setter Property="BorderBrush" Value="#E2E8F0"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="Margin" Value="0,0,16,0"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="20">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="72"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <Grid Grid.Row="0" Margin="0,0,0,12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Border Grid.Column="0" Width="52" Height="52" CornerRadius="14" VerticalAlignment="Center" Margin="0,0,14,0">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#DC2626" Offset="0"/>
+            <GradientStop Color="#4F46E5" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+        <TextBlock Text="!" Foreground="White" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Border>
+      <StackPanel Grid.Column="1" VerticalAlignment="Center">
+        <TextBlock Name="LblMainTitle" Text="Boc tach ma doc trong file Word" Foreground="#0F172A" FontSize="20" FontWeight="Bold"/>
+        <TextBlock Name="LblSubTitle" Text="Loai bo triet de Macro VBA, Shellcode, customUI, Normal.dotm" Foreground="#64748B" FontSize="12" Margin="0,2,0,0"/>
+      </StackPanel>
+      <Border Grid.Column="2" Background="White" CornerRadius="20" Padding="12,8" VerticalAlignment="Center">
+        <StackPanel Orientation="Horizontal">
+          <Border Width="28" Height="28" CornerRadius="14" Background="#EEF2FF" Margin="0,0,8,0">
+            <TextBlock Text="T" Foreground="#6366F1" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Name="LblUser" Text="Anh Thai" Foreground="#0F172A" FontSize="12" FontWeight="Bold"/>
+            <TextBlock Name="LblDept" Text="Phong Tham muu - CATP Quang Ninh" Foreground="#64748B" FontSize="11"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Grid>
+
+    <Border Grid.Row="1" Background="#FEF2F2" BorderBrush="#FECACA" BorderThickness="1" CornerRadius="12" Padding="14,10" Margin="0,0,0,12">
+      <StackPanel>
+        <TextBlock Name="LblChainHeader" Text="Chuoi lay nhiem / So do tan cong:" Foreground="#991B1B" FontWeight="Bold" FontSize="12"/>
+        <TextBlock Name="LblChainSteps" Text="Mo file -> Chay shellcode -> Nhiem Normal.dotm -> Lay sang file khac -> Lay sang may khac" Foreground="#B91C1C" FontWeight="Bold" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+
+    <Border Grid.Row="2" Background="White" CornerRadius="16" Padding="20,16">
+      <StackPanel>
+        <TextBlock Name="LblSectionDir" Text="Thu muc nguon va thu muc luu file sach" FontWeight="Bold" FontSize="13" Foreground="#0F172A" Margin="0,0,0,10"/>
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition/>
+            <RowDefinition/>
+          </Grid.RowDefinitions>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="185"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="96"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Row="0" Grid.Column="0" Name="LblSrc" Text="Thu muc file nghi nhiem" Foreground="#334155" VerticalAlignment="Center"/>
+          <TextBox Grid.Row="0" Grid.Column="1" Name="TxtSrc" Margin="0,0,8,8"/>
+          <Button Grid.Row="0" Grid.Column="2" Name="BtnSrc" Content="Chon..." Background="#EEF2FF" Foreground="#4F46E5" FontWeight="Bold" Margin="0,0,0,8"/>
+
+          <TextBlock Grid.Row="1" Grid.Column="0" Name="LblDst" Text="Thu muc luu file sach" Foreground="#334155" VerticalAlignment="Center"/>
+          <TextBox Grid.Row="1" Grid.Column="1" Name="TxtDst" Margin="0,0,8,0"/>
+          <Button Grid.Row="1" Grid.Column="2" Name="BtnDst" Content="Chon..." Background="#EEF2FF" Foreground="#4F46E5" FontWeight="Bold"/>
+        </Grid>
+
+        <Border Background="#F8FAFC" CornerRadius="10" Padding="12" Margin="0,12,0,0">
+          <StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+              <TextBlock Name="LblScope" Text="Pham vi boc tach" Foreground="#334155" VerticalAlignment="Center" Margin="0,0,8,0"/>
+              <ComboBox Name="CboFormat" Width="400" SelectedIndex="0">
+                <ComboBoxItem Content="Word: .docm -> .docx  +  .dotm -> .dotx"/>
+                <ComboBoxItem Content="Word + Excel + PowerPoint: docm/xlsm/pptm -> docx/xlsx/pptx"/>
+                <ComboBoxItem Content="Chi xu ly tep .docm -> .docx"/>
+              </ComboBox>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal">
+              <CheckBox Name="ChkRecursive" Content="Quet ca thu muc con" IsChecked="True"/>
+              <CheckBox Name="ChkSkip" Content="Bo qua file da boc tach roi" IsChecked="True"/>
+              <CheckBox Name="ChkKeepStruct" Content="Giu nguyen cau truc thu muc" IsChecked="True"/>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+
+        <TextBlock Name="LblTechNote" Text="Co che V10: Boc tach toan bo vbaProject.bin, customUI, activeX, MACROBUTTON." Foreground="#166534" FontSize="11" FontWeight="Bold" Margin="0,10,0,0" TextWrapping="Wrap"/>
+
+        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+          <Button Name="BtnScan" Content="Quet file" Background="#F1F5F9" Foreground="#0F172A" FontWeight="Bold" Margin="0,0,8,0"/>
+          <Button Name="BtnStart" Content="Boc tach tat ca" Background="#4F46E5" Foreground="White" FontWeight="Bold" FontSize="13" Padding="20,10" Margin="0,0,8,0"/>
+          <Button Name="BtnStop" Content="Dung (tat Word + Worker)" Background="#FEE2E2" Foreground="#991B1B" FontWeight="Bold" Margin="0,0,8,0"/>
+          <Button Name="BtnOpenDst" Content="Mo thu muc sach" Background="#F1F5F9" Foreground="#0F172A"/>
+        </StackPanel>
+
+        <TextBlock Name="LblCount" Text="Chua quet." FontWeight="Bold" FontSize="12" Foreground="#0F172A" Margin="0,12,0,6"/>
+        <ProgressBar Name="Progress" Height="10" Minimum="0" Maximum="100"/>
+        <TextBlock Name="LblEta" Text="" FontSize="11" Foreground="#64748B" Margin="0,6,0,0"/>
+        <TextBlock Name="LblCurrent" Text="" FontSize="11" Foreground="#4F46E5" FontWeight="Bold" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+
+    <Border Grid.Row="3" Background="White" CornerRadius="16" Padding="16" Margin="0,12,0,0">
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <TextBlock Grid.Row="0" Name="LblListTitle" Text="Danh sach file can boc tach va nhat ky xu ly" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,8"/>
+        <ListBox Grid.Row="1" Name="LstFiles" FontFamily="Consolas" FontSize="11" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" Margin="0,0,0,8"/>
+        <TextBox Grid.Row="2" Name="TxtLog" FontFamily="Consolas" FontSize="11" Background="#0F172A" Foreground="#E2E8F0" IsReadOnly="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="10"/>
+      </Grid>
+    </Border>
+
+    <StackPanel Grid.Row="4" Margin="0,10,0,0">
+      <TextBlock Name="LblStatus" Text="San sang." Foreground="#4F46E5" FontWeight="Bold" FontSize="11"/>
+      <TextBlock Name="LblFooter1" Text="Lien he ho tro: Anh Thai - Phong Tham muu - CATP Quang Ninh" Foreground="#64748B" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      <TextBlock Name="LblFooter2" Text="Luu y: Luon chay boc tach tu file .docm GOC." Foreground="#DC2626" FontSize="11" FontWeight="Bold" Margin="0,2,0,0"/>
+    </StackPanel>
+  </Grid>
+</Window>
+"@
+
+$reader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($Xaml));
+$Window = [System.Windows.Markup.XamlReader]::Load($reader);
+
+$Window.Title = "Công cụ Bóc tách Mã độc trong File Word";
+$Window.FindName("LblMainTitle").Text = "Bóc tách mã độc trong file Word";
+$Window.FindName("LblSubTitle").Text = "Loại bỏ triệt để Macro VBA, Shellcode, customUI, Normal.dotm — giữ nguyên nội dung văn bản gốc";
+$Window.FindName("LblUser").Text = "Anh Thái";
+$Window.FindName("LblDept").Text = "Phòng Tham mưu • CATP Quảng Ninh";
+$Window.FindName("LblChainHeader").Text = "Chuỗi lây nhiễm / Sơ đồ tấn công bị chặn đứng:";
+$Window.FindName("LblChainSteps").Text = "Mở file → Chạy shellcode → Nhiễm Normal.dotm → Lây sang file khác → Lây sang máy khác";
+$Window.FindName("LblSectionDir").Text = "Thư mục nguồn và thư mục lưu file sạch";
+$Window.FindName("LblSrc").Text = "Thư mục file nghi nhiễm";
+$Window.FindName("LblDst").Text = "Thư mục lưu file sạch";
+$Window.FindName("LblScope").Text = "Phạm vi bóc tách";
+$Window.FindName("LblTechNote").Text = "Cơ chế V10: Bóc tách toàn bộ vbaProject.bin, customUI, activeX, MACROBUTTON ở document + header/footer — mở file lên an toàn tuyệt đối, không ghi file log vào thư mục đích.";
+$Window.FindName("LblListTitle").Text = "Danh sách file cần bóc tách và nhật ký xử lý";
+$Window.FindName("LblFooter1").Text = "Liên hệ hỗ trợ: Anh Thái  •  Phòng Tham mưu  •  CATP Quảng Ninh • Hỗ trợ kỹ thuật hệ thống";
+$Window.FindName("LblFooter2").Text = "Lưu ý: Luôn chạy bóc tách từ file .docm GỐC. Không chạy lại từ thư mục _DOCX_SẠCH.";
+
+$TxtSrc = $Window.FindName("TxtSrc"); $TxtDst = $Window.FindName("TxtDst");
+$BtnSrc = $Window.FindName("BtnSrc"); $BtnDst = $Window.FindName("BtnDst");
+$CboFormat = $Window.FindName("CboFormat");
+$ChkRecursive = $Window.FindName("ChkRecursive"); $ChkSkip = $Window.FindName("ChkSkip"); $ChkKeepStruct = $Window.FindName("ChkKeepStruct");
+$BtnScan = $Window.FindName("BtnScan"); $BtnStart = $Window.FindName("BtnStart");
+$BtnStop = $Window.FindName("BtnStop"); $BtnOpenDst = $Window.FindName("BtnOpenDst");
+$LblCount = $Window.FindName("LblCount"); $Progress = $Window.FindName("Progress"); $LblEta = $Window.FindName("LblEta"); $LblCurrent = $Window.FindName("LblCurrent");
+$LstFiles = $Window.FindName("LstFiles"); $TxtLog = $Window.FindName("TxtLog"); $LblStatus = $Window.FindName("LblStatus");
+
+$BtnSrc.Content = "Chọn...";
+$BtnDst.Content = "Chọn...";
+$CboFormat.Items[2].Content = "Chỉ xử lý tệp .docm → .docx";
+$ChkRecursive.Content = "Quét cả thư mục con";
+$ChkSkip.Content = "Bỏ qua file đã bóc tách rồi";
+$ChkKeepStruct.Content = "Giữ nguyên cấu trúc thư mục";
+$BtnScan.Content = "Quét file";
+$BtnStart.Content = "Bóc tách tất cả";
+$BtnStop.Content = "Dừng (tắt Word + Worker)";
+$BtnOpenDst.Content = "Mở thư mục sạch";
+$LblCount.Text = "Chưa quét.";
+$LblStatus.Text = "Sẵn sàng.";
+
+$script:Files = @(); $script:WorkerProc = $null; $script:LogFile = ""; $script:JobsFile = "";
+$script:Total = 0; $script:Seen = 0; $script:OkCount = 0; $script:FailList = @();
+$script:StartTime = $null; $script:Timer = $null; $script:CurrentFile = "";
+
+function Write-Log($msg) {
+    $TxtLog.AppendText("[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg + $NL);
+    $TxtLog.ScrollToEnd();
+}
+
+function Pick-Folder($textbox) {
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog;
+    $dlg.Description = "Chọn thư mục";
+    if ($textbox.Text -and (Test-Path $textbox.Text)) { $dlg.SelectedPath = $textbox.Text; }
+    if ($dlg.ShowDialog() -eq "OK") { $textbox.Text = $dlg.SelectedPath; }
+}
+
+function Get-Mapping {
+    switch ($CboFormat.SelectedIndex) {
+        1 { return @{ '.docm'='.docx'; '.dotm'='.dotx'; '.xlsm'='.xlsx'; '.xltm'='.xltx'; '.pptm'='.pptx'; '.potm'='.potx' }; }
+        2 { return @{ '.docm'='.docx' }; }
+        default { return @{ '.docm'='.docx'; '.dotm'='.dotx' }; }
+    }
+}
+
+function Get-RelativePath($base, $full) {
+    $u1 = New-Object System.Uri($base.TrimEnd("\") + "\");
+    $u2 = New-Object System.Uri($full);
+    return [System.Uri]::UnescapeDataString($u1.MakeRelativeUri($u2).ToString()).Replace("/", "\");
+}
+
+function Stop-Worker {
+    try { if ($script:WorkerProc -and -not $script:WorkerProc.HasExited) { $script:WorkerProc.Kill(); } } catch {}
+    try { Get-Process WINWORD -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; } catch {}
+    if ($script:Timer) { $script:Timer.Stop(); }
+    $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
+    $LblStatus.Text = "Đã dừng.";
+}
+
+$BtnSrc.Add_Click({
+    Pick-Folder $TxtSrc;
+    if ($TxtSrc.Text) { $TxtDst.Text = Join-Path $TxtSrc.Text "_DOCX_SẠCH"; }
+});
+$BtnDst.Add_Click({ Pick-Folder $TxtDst; });
+$BtnOpenDst.Add_Click({
+    if ($TxtDst.Text) {
+        if (-not (Test-Path $TxtDst.Text)) { New-Item -ItemType Directory -Path $TxtDst.Text -Force | Out-Null; }
+        Start-Process $TxtDst.Text;
+    }
+});
+$BtnStop.Add_Click({ Stop-Worker; Write-Log "Đã bấm Dừng - đã tắt Worker + Word."; });
+
+$BtnScan.Add_Click({
+    if (-not (Test-Path $TxtSrc.Text)) {
+        [System.Windows.MessageBox]::Show("Thư mục nguồn không tồn tại", "Lỗi") | Out-Null;
+        return;
+    }
+    $map = Get-Mapping;
+    $script:Files = @();
+    $LstFiles.Items.Clear();
+    $items = if ($ChkRecursive.IsChecked) { Get-ChildItem -Path $TxtSrc.Text -Recurse -File; } else { Get-ChildItem -Path $TxtSrc.Text -File; }
+    foreach ($f in $items) {
+        if ($map.ContainsKey($f.Extension.ToLower())) {
+            if ($f.Name -match "_SẠCH|_SACH") { continue; }
+            if ($f.FullName -match "_DOCX_SẠCH") { continue; }
+            $script:Files += $f;
+            $LstFiles.Items.Add($f.FullName) | Out-Null;
+        }
+    }
+    $LblCount.Text = "Tìm thấy " + $script:Files.Count + " file chứa macro. Bấm BÓC TÁCH TẤT CẢ để làm sạch.";
+    Write-Log ("Quét xong: " + $script:Files.Count + " file.");
+    if ($script:Files.Count -eq 0) {
+        [System.Windows.MessageBox]::Show("Không tìm thấy file chứa macro nào.", "Quét") | Out-Null;
+    }
+});
+
+$BtnStart.Add_Click({
+    if ($script:Files.Count -eq 0) {
+        $BtnScan.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent));
+        if ($script:Files.Count -eq 0) { return; }
+    }
+    $confirm = "Bóc tách mã độc cho " + $script:Files.Count + " file?" + $NL + "Từ: " + $TxtSrc.Text + $NL + "Lưu file sạch tại: " + $TxtDst.Text;
+    $ans = [System.Windows.MessageBox]::Show($confirm, "Xác nhận bóc tách", "YesNo");
+    if ($ans -ne "Yes") { return; }
+
+    $srcRoot = $TxtSrc.Text;
+    $dstRoot = $TxtDst.Text;
+    $map = Get-Mapping;
+    if (-not (Test-Path $dstRoot)) { New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null; }
+
+    $jobs = @();
+    foreach ($f in $script:Files) {
+        $rel = if ($ChkKeepStruct.IsChecked) { Get-RelativePath $srcRoot $f.FullName; } else { $f.Name; }
+        $dst = Join-Path $dstRoot ([System.IO.Path]::ChangeExtension($rel, $map[$f.Extension.ToLower()]));
+        if ($ChkSkip.IsChecked -and (Test-Path $dst) -and (Get-Item $dst).Length -gt 0) { continue; }
+        $jobs += [PSCustomObject]@{ Src = $f.FullName; Dst = $dst };
+    }
+
+    $script:Total = $jobs.Count;
+    Write-Log ("Cần bóc tách: " + $script:Total + " file.");
+    if ($script:Total -eq 0) {
+        [System.Windows.MessageBox]::Show("Tất cả file đã được bóc tách trước đó.", "Hoàn tất") | Out-Null;
+        return;
+    }
+
+    $runId = [Guid]::NewGuid().ToString("N").Substring(0,8);
+    $script:JobsFile = Join-Path $env:TEMP ("docm_jobs_" + $runId + ".json");
+    $script:LogFile = Join-Path $env:TEMP ("docm_log_" + $runId + ".log");
+    if (Test-Path $script:LogFile) { Remove-Item $script:LogFile -Force; }
+    ConvertTo-Json -InputObject @($jobs) -Depth 3 | Out-File -Encoding UTF8 $script:JobsFile;
+
+    $script:Seen = 0; $script:OkCount = 0; $script:FailList = @(); $script:StartTime = Get-Date;
+    $BtnStart.IsEnabled = $false; $BtnScan.IsEnabled = $false; $LblStatus.Text = "Đang bóc tách mã độc...";
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo;
+    if ($script:IsCompiledExe) {
+        $psi.FileName = $script:HostExe;
+        $psi.Arguments = '-Worker -JobsFile "' + $script:JobsFile + '" -LogFile "' + $script:LogFile + '"';
+    } elseif ($script:SelfPath -and (Test-Path $script:SelfPath)) {
+        $psi.FileName = "powershell.exe";
+        $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $script:SelfPath + '" -Worker -JobsFile "' + $script:JobsFile + '" -LogFile "' + $script:LogFile + '"';
+    } else {
+        [System.Windows.MessageBox]::Show("Vui lòng chạy công cụ từ tệp .ps1 hoặc tệp .exe đã đóng gói.", "Lỗi") | Out-Null;
+        $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
+        return;
+    }
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden;
+    $psi.CreateNoWindow = $true;
+    $psi.UseShellExecute = $false;
+    $psi.RedirectStandardError = $true;
+    $script:WorkerProc = [System.Diagnostics.Process]::Start($psi);
+
+    $script:Timer = New-Object System.Windows.Threading.DispatcherTimer;
+    $script:Timer.Interval = [TimeSpan]::FromMilliseconds(500);
+    $script:Timer.Add_Tick({
+        if (Test-Path $script:LogFile) {
+            $lines = @(Get-Content $script:LogFile -Encoding UTF8 -ErrorAction SilentlyContinue);
+            for ($i = $script:Seen; $i -lt $lines.Count; $i++) {
+                $line = [string]$lines[$i]; $script:Seen++;
+                if ($line -like "OK|*") {
+                    $script:OkCount++;
+                    Write-Log ("ĐÃ LÀM SẠCH: " + [IO.Path]::GetFileName($line.Substring(3)));
+                    $script:CurrentFile = $line.Substring(3);
+                }
+                elseif ($line -like "LOI|*") {
+                    $script:FailList += $line.Substring(4);
+                    Write-Log ("LỖI: " + $line.Substring(4));
+                }
+                elseif ($line -like "DONE|*") {
+                    $script:Timer.Stop();
+                    $elapsed = (Get-Date) - $script:StartTime;
+                    $LblCount.Text = "HOÀN TẤT: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " | Sạch: " + $script:OkCount + " | Lỗi: " + $script:FailList.Count + " | " + [int]$elapsed.TotalSeconds + "s";
+                    $LblStatus.Text = "Hoàn tất bóc tách.";
+                    $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
+                    [System.Windows.MessageBox]::Show("Hoàn tất bóc tách: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " file" + $NL + "Đã làm sạch: " + $script:OkCount + $NL + "Lỗi: " + $script:FailList.Count + $NL + "Thư mục đích chỉ chứa file sạch, không có file log.", "Hoàn tất") | Out-Null;
+                    return;
+                }
+            }
+            $done = $script:OkCount + $script:FailList.Count;
+            if ($script:Total -gt 0) { $Progress.Value = $done * 100 / $script:Total; }
+            if ($done -gt 0) {
+                $elapsed = (Get-Date) - $script:StartTime;
+                $rate = $done / $elapsed.TotalSeconds;
+                $remain = if ($rate -gt 0) { [TimeSpan]::FromSeconds(($script:Total - $done) / $rate); } else { [TimeSpan]::Zero; }
+                $LblEta.Text = "Đã bóc tách " + $done + "/" + $script:Total + " • " + [math]::Round($rate,2) + " file/s • Còn ~ " + $remain.ToString("hh\:mm\:ss");
+                $LblCurrent.Text = "Đang xử lý: " + $script:CurrentFile;
+            }
+        }
+        if ($script:WorkerProc -and $script:WorkerProc.HasExited -and $script:Timer.IsEnabled) {
+            $script:Timer.Stop();
+            $errDetail = $script:WorkerProc.StandardError.ReadToEnd();
+            if ($errDetail) { Write-Log ("Chi tiết lỗi Worker: " + $errDetail.Trim()); }
+            Write-Log "Worker đã dừng đột ngột.";
+            $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
+            $LblStatus.Text = "Worker dừng đột ngột.";
+        }
+    });
+    $script:Timer.Start();
+});
+
+$Window.Add_Closing({ Stop-Worker; });
+$Window.ShowDialog() | Out-Null;
