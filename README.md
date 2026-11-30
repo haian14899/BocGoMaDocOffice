@@ -38,7 +38,13 @@ Công cụ cung cấp 4 chế độ phạm vi bóc tách:
 ## Tính năng chính
 
 - **Giao diện WPF trực quan:** Chọn nhanh thư mục nguồn chứa tệp nghi nhiễm và thư mục đích lưu tệp sạch (mặc định tạo thư mục `_FILE_SẠCH` bên trong thư mục nguồn).
-- **Tùy chọn linh hoạt:**
+- **Đánh dấu trạng thái tệp theo thời gian thực:** Danh sách tệp hiển thị rõ ràng tiến độ từng tệp: `[ĐÃ BÓC TÁCH]` (đã làm sạch thành công), `[LỖI]` (tệp lỗi), `[ĐÃ XÓA GỐC]` (đã dọn dẹp file gốc vào Thùng rác).
+- **Tùy chọn an toàn xóa file gốc sau khi bóc tách:**
+  - Sau khi hoàn tất bóc tách, hộp thoại sẽ tự động gợi ý tùy chọn xóa các file gốc chứa macro đã làm sạch thành công.
+  - Cung cấp nút bấm riêng **"Xóa file gốc đã bóc tách (Thùng rác)"** cho phép người dùng chủ động kiểm tra thư mục sạch trước rồi mới bấm xóa.
+  - **Cơ chế an toàn tối đa:** Chỉ xóa file gốc khi kiểm tra thấy tệp sạch tương ứng đã tồn tại và có dung lượng hợp lệ (> 0 byte).
+  - Tệp gốc được chuyển vào **Thùng rác (Recycle Bin)** của Windows (thay vì xóa vĩnh viễn), cho phép người dùng khôi phục lại bất kỳ lúc nào nếu cần.
+- **Tùy chọn quét linh hoạt:**
   - Quét cả thư mục con.
   - Bỏ qua các tệp đã bóc tách trước đó.
   - Giữ nguyên cấu trúc thư mục gốc ở thư mục đích.
@@ -57,7 +63,11 @@ Công cụ cung cấp 4 chế độ phạm vi bóc tách:
 3. Chọn **Phạm vi bóc tách** (mặc định quét toàn bộ Office hoặc chọn riêng Excel).
 4. Bấm **Quét file** để kiểm tra danh sách tệp cần xử lý.
 5. Bấm **Bóc tách tất cả** và xác nhận để bắt đầu làm sạch.
-6. Sau khi hoàn tất, bấm **Mở thư mục sạch** để kiểm tra kết quả.
+6. Khi xử lý, danh sách file sẽ hiển thị trạng thái `[ĐÃ BÓC TÁCH]` hoặc `[LỖI]` trực tiếp.
+7. Sau khi hoàn tất:
+   - Hộp thoại thông báo sẽ hiển thị kết quả và hỏi bạn có muốn xóa các file gốc đã bóc tách hay không (chọn **Yes** để xóa ngay).
+   - Hoặc bạn có thể bấm **Mở thư mục sạch** để kiểm tra file trước, sau đó bấm nút **Xóa file gốc đã bóc tách (Thùng rác)** bất cứ lúc nào.
+   - Các file gốc được chuyển an toàn vào Thùng rác (Recycle Bin) của Windows.
 
 > **Lưu ý:** Luôn chạy bóc tách từ tệp macro **GỐC**. Không chạy lại từ thư mục `_FILE_SẠCH`.
 

@@ -12,6 +12,7 @@ $script:IsCompiledExe = ($script:HostExe -and ($script:HostExe -notmatch '(?i)\\
 $NL = [Environment]::NewLine;
 Add-Type -AssemblyName System.IO.Compression;
 Add-Type -AssemblyName System.IO.Compression.FileSystem;
+Add-Type -AssemblyName Microsoft.VisualBasic;
 
 function Get-XmlDoc($text) {
     $xd = New-Object System.Xml.XmlDocument;
@@ -612,7 +613,8 @@ $Xaml = @"
           <Button Name="BtnScan" Content="Quet file" Background="#F1F5F9" Foreground="#0F172A" FontWeight="Bold" Margin="0,0,8,0"/>
           <Button Name="BtnStart" Content="Boc tach tat ca" Background="#4F46E5" Foreground="White" FontWeight="Bold" FontSize="13" Padding="20,10" Margin="0,0,8,0"/>
           <Button Name="BtnStop" Content="Dung (tat Word + Worker)" Background="#FEE2E2" Foreground="#991B1B" FontWeight="Bold" Margin="0,0,8,0"/>
-          <Button Name="BtnOpenDst" Content="Mo thu muc sach" Background="#F1F5F9" Foreground="#0F172A"/>
+          <Button Name="BtnOpenDst" Content="Mo thu muc sach" Background="#F1F5F9" Foreground="#0F172A" Margin="0,0,8,0"/>
+          <Button Name="BtnDeleteSrc" Content="Xoa file goc da boc tach" Background="#FEF2F2" Foreground="#DC2626" FontWeight="Bold" IsEnabled="False"/>
         </StackPanel>
 
         <TextBlock Name="LblCount" Text="Chua quet." FontWeight="Bold" FontSize="12" Foreground="#0F172A" Margin="0,12,0,6"/>
@@ -669,6 +671,7 @@ $CboFormat = $Window.FindName("CboFormat");
 $ChkRecursive = $Window.FindName("ChkRecursive"); $ChkSkip = $Window.FindName("ChkSkip"); $ChkKeepStruct = $Window.FindName("ChkKeepStruct");
 $BtnScan = $Window.FindName("BtnScan"); $BtnStart = $Window.FindName("BtnStart");
 $BtnStop = $Window.FindName("BtnStop"); $BtnOpenDst = $Window.FindName("BtnOpenDst");
+$BtnDeleteSrc = $Window.FindName("BtnDeleteSrc");
 $LblCount = $Window.FindName("LblCount"); $Progress = $Window.FindName("Progress"); $LblEta = $Window.FindName("LblEta"); $LblCurrent = $Window.FindName("LblCurrent");
 $LstFiles = $Window.FindName("LstFiles"); $TxtLog = $Window.FindName("TxtLog"); $LblStatus = $Window.FindName("LblStatus");
 
@@ -685,12 +688,14 @@ $BtnScan.Content = "Quét file";
 $BtnStart.Content = "Bóc tách tất cả";
 $BtnStop.Content = "Dừng (tắt Word/Excel + Worker)";
 $BtnOpenDst.Content = "Mở thư mục sạch";
+$BtnDeleteSrc.Content = "Xóa file gốc đã bóc tách (Thùng rác)";
 $LblCount.Text = "Chưa quét.";
 $LblStatus.Text = "Sẵn sàng.";
 
 $script:Files = @(); $script:WorkerProc = $null; $script:LogFile = ""; $script:JobsFile = ""; $script:ResultLogFile = "";
 $script:Total = 0; $script:Seen = 0; $script:OkCount = 0; $script:FailList = @();
 $script:StartTime = $null; $script:Timer = $null; $script:CurrentFile = "";
+$script:ProcessedPairs = @();
 
 function Write-Log($msg) {
     $line = "[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg;
@@ -745,8 +750,101 @@ function Stop-Worker {
     try { Get-Process POWERPNT -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; } catch {}
     if ($script:Timer) { $script:Timer.Stop(); }
     $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
+    if ($script:ProcessedPairs.Count -gt 0) { $BtnDeleteSrc.IsEnabled = $true; }
     $LblStatus.Text = "Đã dừng.";
 }
+
+function Delete-OriginalFiles([switch]$SkipConfirm) {
+    if (-not $script:ProcessedPairs -or $script:ProcessedPairs.Count -eq 0) {
+        [System.Windows.MessageBox]::Show("Không có file nào đã bóc tách thành công để xóa.", "Thông báo") | Out-Null;
+        return;
+    }
+
+    $count = $script:ProcessedPairs.Count;
+    if (-not $SkipConfirm) {
+        $msg = "Bạn có chắc chắn muốn XÓA $count file gốc đã bóc tách thành công không?`n`n" +
+               "LƯU Ý AN TOÀN:`n" +
+               "- Các file gốc sẽ được chuyển an toàn vào Thùng rác (Recycle Bin) của Windows.`n" +
+               "- Bạn có thể mở Recycle Bin khôi phục lại bất kỳ lúc nào nếu cần.`n" +
+               "- Hệ thống luôn kiểm tra kỹ file sạch đã được tạo hoàn chỉnh trước khi xóa.";
+        $ans = [System.Windows.MessageBox]::Show($msg, "Xác nhận xóa file gốc", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning);
+        if ($ans -ne [System.Windows.MessageBoxResult]::Yes -and $ans.ToString() -ne "Yes") { return; }
+    }
+
+    $delCount = 0;
+    $skipCount = 0;
+    $delErrors = @();
+
+    Write-Log ("--- BẮT ĐẦU XÓA $count FILE GỐC (CHUYỂN VÀO THÙNG RÁC) ---");
+
+    $toDelete = @($script:ProcessedPairs);
+    foreach ($pair in $toDelete) {
+        $src = $pair.Src;
+        $dst = $pair.Dst;
+
+        if (-not (Test-Path -LiteralPath $src)) {
+            Write-Log ("Bỏ qua (file gốc không còn tồn tại): " + $src);
+            $skipCount++;
+            continue;
+        }
+
+        # Kiem tra an toan toi thuong: Tep dich phai ton tai va co dung luong > 0
+        if ($dst -and (Test-Path -LiteralPath $dst)) {
+            $dstSize = (Get-Item -LiteralPath $dst).Length;
+            if ($dstSize -le 0) {
+                Write-Log ("CẢNH BÁO: Bỏ qua không xóa vì file sạch có dung lượng 0 byte: " + $src);
+                $skipCount++;
+                continue;
+            }
+        } else {
+            Write-Log ("CẢNH BÁO: Bỏ qua không xóa vì chưa thấy file sạch tương ứng: " + $src);
+            $skipCount++;
+            continue;
+        }
+
+        try {
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
+                $src,
+                [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+                [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin
+            );
+            $delCount++;
+            Write-Log ("ĐÃ XÓA GỐC (vào Thùng rác): " + $src);
+
+            # Cap nhat danh dau trong ListBox
+            for ($idx = 0; $idx -lt $LstFiles.Items.Count; $idx++) {
+                $itemStr = [string]$LstFiles.Items[$idx];
+                if ($itemStr -eq $src -or $itemStr.EndsWith($src)) {
+                    $LstFiles.Items[$idx] = "[ĐÃ XÓA GỐC] " + $src;
+                    break;
+                }
+            }
+        } catch {
+            $delErrors += ($src + " :: " + $_.Exception.Message);
+            Write-Log ("LỖI XÓA: " + $src + " :: " + $_.Exception.Message);
+        }
+    }
+
+    Write-Log ("--- KẾT THÚC XÓA FILE GỐC: Đã xóa $delCount, Bỏ qua $skipCount, Lỗi $($delErrors.Count) ---");
+
+    # Giu lai cac muc chua xoa duoc trong processed pairs
+    $script:ProcessedPairs = @($script:ProcessedPairs | Where-Object { Test-Path -LiteralPath $_.Src });
+    if ($script:ProcessedPairs.Count -eq 0) {
+        $BtnDeleteSrc.IsEnabled = $false;
+    }
+
+    [System.Windows.MessageBox]::Show(
+        "Đã chuyển thành công $delCount file gốc vào Thùng rác (Recycle Bin) an toàn." + $NL +
+        (if ($skipCount -gt 0) { "Bỏ qua: $skipCount file." + $NL } else { "" }) +
+        (if ($delErrors.Count -gt 0) { "Lỗi khi xóa: $($delErrors.Count) file." + $NL } else { "" }) +
+        "Bạn có thể mở Recycle Bin trên Windows để kiểm tra hoặc khôi phục nếu cần.",
+        "Xóa file gốc hoàn tất",
+        [System.Windows.MessageBoxButton]::OK,
+        [System.Windows.MessageBoxImage]::Information
+    ) | Out-Null;
+}
+
+$BtnDeleteSrc.Add_Click({ Delete-OriginalFiles; });
 
 $BtnSrc.Add_Click({
     Pick-Folder $TxtSrc;
@@ -768,6 +866,8 @@ $BtnScan.Add_Click({
     }
     $map = Get-Mapping;
     $script:Files = @();
+    $script:ProcessedPairs = @();
+    $BtnDeleteSrc.IsEnabled = $false;
     $LstFiles.Items.Clear();
     $items = if ($ChkRecursive.IsChecked) { Get-ChildItem -Path $TxtSrc.Text -Recurse -File; } else { Get-ChildItem -Path $TxtSrc.Text -File; }
     foreach ($f in $items) {
@@ -799,18 +899,34 @@ $BtnStart.Add_Click({
     $map = Get-Mapping;
     if (-not (Test-Path $dstRoot)) { New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null; }
 
+    $script:ProcessedPairs = @();
+    $BtnDeleteSrc.IsEnabled = $false;
+
     $jobs = @();
     foreach ($f in $script:Files) {
         $rel = if ($ChkKeepStruct.IsChecked) { Get-RelativePath $srcRoot $f.FullName; } else { $f.Name; }
         $dst = Join-Path $dstRoot ([System.IO.Path]::ChangeExtension($rel, $map[$f.Extension.ToLower()]));
-        if ($ChkSkip.IsChecked -and (Test-Path $dst) -and (Get-Item $dst).Length -gt 0) { continue; }
+        if ($ChkSkip.IsChecked -and (Test-Path $dst) -and (Get-Item $dst).Length -gt 0) {
+            $script:ProcessedPairs += [PSCustomObject]@{ Src = $f.FullName; Dst = $dst };
+            for ($idx = 0; $idx -lt $LstFiles.Items.Count; $idx++) {
+                $itemStr = [string]$LstFiles.Items[$idx];
+                if ($itemStr -eq $f.FullName -or $itemStr.EndsWith($f.FullName)) {
+                    $LstFiles.Items[$idx] = "[ĐÃ BÓC TÁCH] " + $f.FullName;
+                    break;
+                }
+            }
+            continue;
+        }
         $jobs += [PSCustomObject]@{ Src = $f.FullName; Dst = $dst };
     }
 
     $script:Total = $jobs.Count;
     Write-Log ("Cần bóc tách: " + $script:Total + " file.");
     if ($script:Total -eq 0) {
-        [System.Windows.MessageBox]::Show("Tất cả file đã được bóc tách trước đó.", "Hoàn tất") | Out-Null;
+        if ($script:ProcessedPairs.Count -gt 0) {
+            $BtnDeleteSrc.IsEnabled = $true;
+        }
+        [System.Windows.MessageBox]::Show("Tất cả file đã được bóc tách trước đó." + (if ($script:ProcessedPairs.Count -gt 0) { "`nBạn có thể bấm nút 'Xóa file gốc đã bóc tách' nếu muốn dọn dẹp các file gốc này." } else { "" }), "Hoàn tất") | Out-Null;
         return;
     }
 
@@ -866,13 +982,36 @@ $BtnStart.Add_Click({
                 elseif ($line -like "OK|*") {
                     $script:OkCount++;
                     $detail = $line.Substring(3);
-                    $srcOnly = ($detail -split " -> ")[0];
+                    $parts = $detail -split " -> ";
+                    $srcOnly = $parts[0].Trim();
+                    $dstOnly = if ($parts.Length -gt 1) { $parts[1].Trim() } else { "" };
+                    $script:ProcessedPairs += [PSCustomObject]@{ Src = $srcOnly; Dst = $dstOnly };
                     Write-Log ("ĐÃ LÀM SẠCH: " + $detail);
                     $script:CurrentFile = $srcOnly;
+
+                    for ($idx = 0; $idx -lt $LstFiles.Items.Count; $idx++) {
+                        $itemStr = [string]$LstFiles.Items[$idx];
+                        if ($itemStr -eq $srcOnly -or $itemStr.EndsWith($srcOnly)) {
+                            $LstFiles.Items[$idx] = "[ĐÃ BÓC TÁCH] " + $srcOnly;
+                            $LstFiles.ScrollIntoView($LstFiles.Items[$idx]);
+                            break;
+                        }
+                    }
                 }
                 elseif ($line -like "LOI|*") {
-                    $script:FailList += $line.Substring(4);
-                    Write-Log ("LỖI: " + $line.Substring(4));
+                    $errText = $line.Substring(4);
+                    $script:FailList += $errText;
+                    Write-Log ("LỖI: " + $errText);
+                    $srcErr = ($errText -split " :: ")[0].Trim();
+
+                    for ($idx = 0; $idx -lt $LstFiles.Items.Count; $idx++) {
+                        $itemStr = [string]$LstFiles.Items[$idx];
+                        if ($itemStr -eq $srcErr -or $itemStr.EndsWith($srcErr)) {
+                            $LstFiles.Items[$idx] = "[LỖI] " + $srcErr;
+                            $LstFiles.ScrollIntoView($LstFiles.Items[$idx]);
+                            break;
+                        }
+                    }
                 }
                 elseif ($line -like "DONE|*") {
                     $script:Timer.Stop();
@@ -882,7 +1021,27 @@ $BtnStart.Add_Click({
                     Write-Log $summary;
                     $LblStatus.Text = "Hoàn tất bóc tách.";
                     $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
-                    [System.Windows.MessageBox]::Show("Hoàn tất bóc tách: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " file" + $NL + "Đã làm sạch: " + $script:OkCount + $NL + "Lỗi: " + $script:FailList.Count + $NL + "File log chi tiết: " + $script:ResultLogFile, "Hoàn tất") | Out-Null;
+                    if ($script:ProcessedPairs.Count -gt 0) { $BtnDeleteSrc.IsEnabled = $true; }
+
+                    $promptDel = if ($script:ProcessedPairs.Count -gt 0) {
+                        $NL + $NL + "Bạn có muốn XÓA " + $script:ProcessedPairs.Count + " file gốc chứa macro đã bóc tách thành công không?" + $NL +
+                        "(Lưu ý: File gốc sẽ được chuyển an toàn vào Thùng rác - Recycle Bin để có thể khôi phục khi cần)."
+                    } else { "" };
+
+                    $choice = [System.Windows.MessageBox]::Show(
+                        "Hoàn tất bóc tách: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " file" + $NL +
+                        "Đã làm sạch: " + $script:OkCount + $NL +
+                        "Lỗi: " + $script:FailList.Count + $NL +
+                        "File log chi tiết: " + $script:ResultLogFile +
+                        $promptDel,
+                        "Hoàn tất bóc tách",
+                        (if ($script:ProcessedPairs.Count -gt 0) { [System.Windows.MessageBoxButton]::YesNo } else { [System.Windows.MessageBoxButton]::OK }),
+                        [System.Windows.MessageBoxImage]::Information
+                    );
+
+                    if ($script:ProcessedPairs.Count -gt 0 -and ($choice -eq [System.Windows.MessageBoxResult]::Yes -or $choice.ToString() -eq "Yes")) {
+                        Delete-OriginalFiles -SkipConfirm;
+                    }
                     return;
                 }
             }
@@ -902,6 +1061,7 @@ $BtnStart.Add_Click({
             if ($errDetail) { Write-Log ("Chi tiết lỗi Worker: " + $errDetail.Trim()); }
             Write-Log "Worker đã dừng đột ngột.";
             $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
+            if ($script:ProcessedPairs.Count -gt 0) { $BtnDeleteSrc.IsEnabled = $true; }
             $LblStatus.Text = "Worker dừng đột ngột.";
         }
     });
