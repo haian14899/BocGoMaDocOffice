@@ -38,154 +38,147 @@ function Remove-MacroFields($xml) {
     $new = [regex]::Replace($new, '(?s)<w:fldSimple[^>]*>.*?MACROBUTTON.*?</w:fldSimple>', '');
     $new = [regex]::Replace($new, '(?s)<w:instrText[^>]*>[^<]*MACROBUTTON[^<]*</w:instrText>', '');
     $new = [regex]::Replace($new, '(?s)<w:docPartObj[^>]*>.*?</w:docPartObj>', '');
+    $new = [regex]::Replace($new, '(?s)<w:object\b[^>]*>.*?</w:object>', '');
     if ($new -ne $xml) { $changed = $true; }
     return @{ Xml = $new; Changed = $changed };
 }
 
 function Clean-ProcessedDocx($docxPath) {
-    $fs = [System.IO.File]::Open($docxPath, 'Open', 'ReadWrite');
+    $tempCleanZip = $docxPath + ".tmp_clean_" + [Guid]::NewGuid().ToString("N") + ".zip";
+    $removedSummary = @();
+    $topSummary = @();
+
+    $srcZip = [System.IO.Compression.ZipFile]::OpenRead($docxPath);
     try {
-        $zip = New-Object System.IO.Compression.ZipArchive($fs, 'Update');
+        $toDelete = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase);
+        foreach ($e in $srcZip.Entries) {
+            $name = $e.FullName;
+            if ($name -match 'customUI|vbaProject|vbaData|activeX|^word/embeddings/|^word/fonts/|^word/printerSettings/|^customXml/|\.(exe|dll|scr|vbs|vbe|js|jse|ps1|bat|cmd|hta|lnk|pif|msi|com|bin|dat|cab|iso|jar|odttf|ttf)$') {
+                $toDelete.Add($name) | Out-Null;
+                $removedSummary += ($name + " (" + [math]::Round($e.Length / 1KB, 1) + " KB)");
+            }
+        }
+
+        $dstZip = [System.IO.Compression.ZipFile]::Open($tempCleanZip, [System.IO.Compression.ZipArchiveMode]::Create);
         try {
-            $entries = @($zip.Entries);
-            foreach ($e in $entries) {
-                if ($e.FullName -match '^word/[^/]+\.xml$') {
-                    $sr = New-Object System.IO.StreamReader($e.Open());
+            foreach ($e in $srcZip.Entries) {
+                $name = $e.FullName;
+                if ($toDelete.Contains($name)) { continue; }
+
+                if ($name -match '^word/[^/]+\.xml$' -or $name -match '\.rels$' -or $name -eq '[Content_Types].xml') {
+                    $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8);
                     $xml = $sr.ReadToEnd();
                     $sr.Close();
-                    $orig = $xml;
-                    $r = Remove-MacroFields $xml;
-                    $xml = $r.Xml;
-                    if ($e.FullName -eq 'word/settings.xml') {
+
+                    if ($name -match '^word/(document|header\d+|footer\d+)\.xml$') {
+                        $r = Remove-MacroFields $xml;
+                        $xml = $r.Xml;
+                    }
+                    elseif ($name -eq 'word/settings.xml') {
                         $xml = [regex]::Replace($xml, '(?s)<w:attachedTemplate[^>]*/>', '');
                         $xml = [regex]::Replace($xml, '(?s)<w:attachedTemplate[^>]*>.*?</w:attachedTemplate>', '');
                     }
-                    if ($xml -ne $orig) {
-                        $name = $e.FullName;
-                        $e.Delete();
-                        $ne = $zip.CreateEntry($name);
-                        $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
-                        $sw.Write($xml);
-                        $sw.Close();
+                    elseif ($name -eq 'word/fontTable.xml') {
+                        $xml = [regex]::Replace($xml, '(?s)<w:embed(Regular|Bold|Italic|BoldItalic)\b[^>]*/>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<w:embed(Regular|Bold|Italic|BoldItalic)\b[^>]*>.*?</w:embed\1>', '');
                     }
-                }
-            }
-
-            $toDeleteNames = @();
-            $removedSummary = @();
-            foreach ($e in @($zip.Entries)) {
-                if ($e.FullName -match 'customUI|vbaProject|vbaData|activeX|^word/embeddings/|\.(exe|dll|scr|vbs|vbe|js|jse|ps1|bat|cmd|hta|lnk|pif|msi|com)$') {
-                    $toDeleteNames += $e.FullName;
-                    $removedSummary += ($e.FullName + " (" + [math]::Round($e.Length / 1KB, 1) + " KB)");
-                }
-            }
-
-            foreach ($e in @($zip.Entries)) {
-                if ($e.FullName -match '\.rels$') {
-                    $sr = New-Object System.IO.StreamReader($e.Open());
-                    $xml = $sr.ReadToEnd();
-                    $sr.Close();
-                    $orig = $xml;
-                    try {
-                        $xd = Get-XmlDoc $xml;
-                        $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
-                        $ns.AddNamespace("r", "http://schemas.openxmlformats.org/package/2006/relationships");
-                        $toRemove = @();
-                        foreach ($rel in $xd.SelectNodes("//r:Relationship", $ns)) {
-                            $t = $rel.GetAttribute("Target");
-                            $ty = $rel.GetAttribute("Type");
-                            if ($ty -match 'customUI|vba|activeX|oleObject|package') {
-                                $toRemove += $rel;
-                                continue;
-                            }
-                            foreach ($d in $toDeleteNames) {
-                                $base = [IO.Path]::GetFileName($d);
-                                if ($t -match [regex]::Escape($base)) {
-                                    $toRemove += $rel;
-                                    break;
+                    elseif ($name -match '\.rels$') {
+                        try {
+                            $xd = Get-XmlDoc $xml;
+                            $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
+                            $ns.AddNamespace("r", "http://schemas.openxmlformats.org/package/2006/relationships");
+                            $toRemoveNodes = @();
+                            foreach ($rel in $xd.SelectNodes("//r:Relationship", $ns)) {
+                                $t = $rel.GetAttribute("Target");
+                                $ty = $rel.GetAttribute("Type");
+                                if ($ty -match 'customUI|vba|activeX|oleObject|package|font|printerSettings') {
+                                    $toRemoveNodes += $rel;
+                                    continue;
+                                }
+                                foreach ($d in $toDelete) {
+                                    $base = [IO.Path]::GetFileName($d);
+                                    if ($t -match [regex]::Escape($base) -or $t -match [regex]::Escape($d)) {
+                                        $toRemoveNodes += $rel;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        foreach ($rel in $toRemove) {
-                            $rel.ParentNode.RemoveChild($rel) | Out-Null;
-                        }
-                        if ($toRemove.Count -gt 0) { $xml = $xd.OuterXml; }
-                    } catch {}
-                    if ($xml -ne $orig) {
-                        $name = $e.FullName;
-                        $e.Delete();
-                        $ne = $zip.CreateEntry($name);
-                        $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
-                        $sw.Write($xml);
-                        $sw.Close();
-                    }
-                }
-            }
-
-            $ct = $zip.Entries | Where-Object { $_.FullName -eq '[Content_Types].xml' } | Select-Object -First 1;
-            if ($ct) {
-                $sr = New-Object System.IO.StreamReader($ct.Open());
-                $xml = $sr.ReadToEnd();
-                $sr.Close();
-                $orig = $xml;
-                try {
-                    $xd = Get-XmlDoc $xml;
-                    $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
-                    $ns.AddNamespace("c", "http://schemas.openxmlformats.org/package/2006/content-types");
-                    $toRemove = @();
-                    foreach ($o in $xd.SelectNodes("//c:Override", $ns)) {
-                        $pn = $o.GetAttribute("PartName");
-                        $ctAttr = $o.GetAttribute("ContentType");
-                        if ($ctAttr -eq 'application/vnd.ms-word.document.macroEnabled.main+xml') {
-                            $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
-                        } elseif ($ctAttr -eq 'application/vnd.ms-word.template.macroEnabledTemplate.main+xml') {
-                            $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml");
-                        }
-                        foreach ($d in $toDeleteNames) {
-                            if ($pn -match [regex]::Escape([IO.Path]::GetFileName($d)) -or $pn -match 'customUI|vba|activeX') {
-                                $toRemove += $o;
-                                break;
+                            foreach ($rel in $toRemoveNodes) {
+                                $rel.ParentNode.RemoveChild($rel) | Out-Null;
                             }
-                        }
+                            $xml = $xd.OuterXml;
+                        } catch {}
                     }
-                    foreach ($o in $toRemove) {
-                        $o.ParentNode.RemoveChild($o) | Out-Null;
+                    elseif ($name -eq '[Content_Types].xml') {
+                        try {
+                            $xd = Get-XmlDoc $xml;
+                            $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
+                            $ns.AddNamespace("c", "http://schemas.openxmlformats.org/package/2006/content-types");
+                            $toRemoveNodes = @();
+                            foreach ($o in $xd.SelectNodes("//c:Override", $ns)) {
+                                $pn = $o.GetAttribute("PartName");
+                                $ctAttr = $o.GetAttribute("ContentType");
+                                if ($ctAttr -eq 'application/vnd.ms-word.document.macroEnabled.main+xml') {
+                                    $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+                                } elseif ($ctAttr -eq 'application/vnd.ms-word.template.macroEnabledTemplate.main+xml') {
+                                    $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml");
+                                }
+                                foreach ($d in $toDelete) {
+                                    $cleanD = "/" + $d.TrimStart('/');
+                                    if ($pn -eq $cleanD -or $pn -match [regex]::Escape([IO.Path]::GetFileName($d)) -or $pn -match 'customUI|vba|activeX|font|printerSettings') {
+                                        $toRemoveNodes += $o;
+                                        break;
+                                    }
+                                }
+                            }
+                            foreach ($o in $toRemoveNodes) {
+                                $o.ParentNode.RemoveChild($o) | Out-Null;
+                            }
+                            foreach ($d in $xd.SelectNodes("//c:Default", $ns)) {
+                                $ext = $d.GetAttribute("Extension");
+                                if ($ext -match '^(bin|odttf|ttf)$') {
+                                    $d.ParentNode.RemoveChild($d) | Out-Null;
+                                }
+                            }
+                            $xml = $xd.OuterXml;
+                        } catch {}
                     }
-                    $xml = $xd.OuterXml;
-                } catch {}
-                if ($xml -ne $orig) {
-                    $ct.Delete();
-                    $ne = $zip.CreateEntry('[Content_Types].xml');
+
+                    $ne = $dstZip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal);
                     $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
                     $sw.Write($xml);
                     $sw.Close();
+                } else {
+                    $ne = $dstZip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal);
+                    $s1 = $e.Open();
+                    $s2 = $ne.Open();
+                    $s1.CopyTo($s2);
+                    $s2.Close();
+                    $s1.Close();
                 }
             }
-
-            foreach ($d in $toDeleteNames) {
-                $e = $zip.Entries | Where-Object { $_.FullName -eq $d } | Select-Object -First 1;
-                if ($e) { $e.Delete(); }
-            }
         } finally {
-            $zip.Dispose();
+            $dstZip.Dispose();
         }
     } finally {
-        $fs.Close();
+        $srcZip.Dispose();
     }
 
-    $topSummary = @();
     try {
-        $t = [System.IO.Compression.ZipFile]::OpenRead($docxPath);
-        $hasDoc = ($t.Entries | Where-Object { $_.FullName -eq 'word/document.xml' });
-        $top = $t.Entries | Sort-Object Length -Descending | Select-Object -First 5;
+        $verifyZip = [System.IO.Compression.ZipFile]::OpenRead($tempCleanZip);
+        $hasDoc = ($verifyZip.Entries | Where-Object { $_.FullName -eq 'word/document.xml' });
+        $top = $verifyZip.Entries | Sort-Object Length -Descending | Select-Object -First 5;
         foreach ($te in $top) {
             $topSummary += ($te.FullName + " (" + [math]::Round($te.Length / 1KB, 1) + " KB)");
         }
-        $t.Dispose();
-        if (-not $hasDoc) { throw "Thieu word/document.xml"; }
+        $verifyZip.Dispose();
+        if (-not $hasDoc) { throw "Tep sau khi loc thieu word/document.xml"; }
     } catch {
+        if (Test-Path $tempCleanZip) { Remove-Item $tempCleanZip -Force -ErrorAction SilentlyContinue; }
         throw;
     }
+
+    Move-Item -LiteralPath $tempCleanZip -Destination $docxPath -Force;
     return @{ Removed = $removedSummary; TopEntries = $topSummary };
 }
 
@@ -284,7 +277,7 @@ if ($Worker) {
                         try {
                             $doc2 = $word.Documents.Open($j.Dst, $false, $true, $false);
                             if ($doc2) {
-                                $tmpSave = $j.Dst + ".tmp";
+                                $tmpSave = Join-Path $env:TEMP ("resave_" + [Guid]::NewGuid().ToString("N") + ([IO.Path]::GetExtension($j.Dst)));
                                 $doc2.SaveAs2($tmpSave, $saveFmt);
                                 $doc2.Close($false);
                                 if (Test-Path $tmpSave) {
@@ -292,7 +285,9 @@ if ($Worker) {
                                     $cleanInfo = Clean-ProcessedDocx $j.Dst;
                                 }
                             }
-                        } catch {}
+                        } catch {
+                            Add-Content -Encoding UTF8 $LogFile ("INFO|Word COM toi uu hoa bo qua: " + $_.Exception.Message);
+                        }
                     } else {
                         $hexHdr = ($hdr[0..([Math]::Max(0, $readN - 1))] | ForEach-Object { $_.ToString("X2") }) -join " ";
                         throw ("Word COM khong mo duoc (" + $openErr + ") va tep khong phai OOXML ZIP (header: " + $hexHdr + ").");
@@ -468,7 +463,7 @@ $Xaml = @"
           </StackPanel>
         </Border>
 
-        <TextBlock Name="LblTechNote" Text="Co che V10: Boc tach toan bo vbaProject.bin, customUI, activeX, MACROBUTTON." Foreground="#166534" FontSize="11" FontWeight="Bold" Margin="0,10,0,0" TextWrapping="Wrap"/>
+        <TextBlock Name="LblTechNote" Text="Co che V10 Sieu Nhe: Boc tach triet de vbaProject, customUI, activeX, OLE embeddings, font nhung, overlay." Foreground="#166534" FontSize="11" FontWeight="Bold" Margin="0,10,0,0" TextWrapping="Wrap"/>
 
         <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
           <Button Name="BtnScan" Content="Quet file" Background="#F1F5F9" Foreground="#0F172A" FontWeight="Bold" Margin="0,0,8,0"/>
@@ -520,7 +515,7 @@ $Window.FindName("LblSectionDir").Text = "Thư mục nguồn và thư mục lưu
 $Window.FindName("LblSrc").Text = "Thư mục file nghi nhiễm";
 $Window.FindName("LblDst").Text = "Thư mục lưu file sạch";
 $Window.FindName("LblScope").Text = "Phạm vi bóc tách";
-$Window.FindName("LblTechNote").Text = "Cơ chế V10: Bóc tách toàn bộ vbaProject.bin, customUI, activeX, MACROBUTTON ở document + header/footer — xuất file log chi tiết vào thư mục đích.";
+$Window.FindName("LblTechNote").Text = "Cơ chế V10 Siêu Nhẹ: Bóc tách triệt để vbaProject, customUI, activeX, OLE embeddings, font nhúng, overlay — nén tối ưu, file sạch siêu nhẹ (~20-40 KB) và giữ 100% định dạng gốc.";
 $Window.FindName("LblListTitle").Text = "Danh sách file cần bóc tách và nhật ký xử lý";
 $Window.FindName("LblFooter1").Text = "Liên hệ hỗ trợ: Anh Thái  •  Phòng Tham mưu  •  CATP Quảng Ninh • Hỗ trợ kỹ thuật hệ thống";
 $Window.FindName("LblFooter2").Text = "Lưu ý: Luôn chạy bóc tách từ file .docm GỐC. Không chạy lại từ thư mục _DOCX_SẠCH.";

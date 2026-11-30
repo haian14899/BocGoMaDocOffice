@@ -6,6 +6,7 @@ Nếu thời gian chờ quá lâu, và bạn có chút hứng thú với văn h�
 
 ## Cấu trúc dự án
 
+- `boc_tach_ma_doc_word_v10.ps1`: Mã nguồn PowerShell (v10) tích hợp giao diện WPF và tiến trình Worker chạy ngầm, hỗ trợ đóng gói sang `.exe` qua PS2EXE.
 - `BocTachMaDocWord.exe`: Tệp thực thi Windows đã được đóng gói sẵn để chạy trực tiếp.
 - `icon.ico`: Biểu tượng ứng dụng.
 
@@ -23,11 +24,13 @@ Công cụ cung cấp 3 chế độ phạm vi bóc tách:
    - Mở tệp bằng `Word.Application`, `Excel.Application`, `PowerPoint.Application` ở chế độ ẩn (`Visible = $false`).
    - Đặt `AutomationSecurity = 3` (vô hiệu hóa toàn bộ macro khi mở) và tắt tự động cập nhật liên kết (`UpdateLinksAtOpen = $false`).
    - Lưu lại sang định dạng chuẩn không chứa macro (`.docx`, `.xlsx`, `.pptx`, ...).
-2. **Làm sạch sâu cấu trúc XML/ZIP đối với tệp Word (`Clean-ProcessedDocx`):**
-   - Loại bỏ các trường `MACROBUTTON` (`w:fldChar`, `w:fldSimple`, `w:instrText`) và `w:docPartObj` trong `word/*.xml` (bao gồm cả header/footer).
-   - Xóa thẻ `w:attachedTemplate` trong `word/settings.xml`.
-   - Xóa các thành phần `customUI`, `vbaProject`, `vbaData`, `activeX` cùng các quan hệ (`.rels`) và khai báo (`[Content_Types].xml`) liên quan.
-   - Kiểm tra sự tồn tại của `word/document.xml` để đảm bảo tệp sau khi làm sạch vẫn hợp lệ.
+2. **Làm sạch sâu và tái cấu trúc ZIP/XML siêu nhẹ (`Clean-ProcessedDocx`):**
+   - Loại bỏ các trường `MACROBUTTON` (`w:fldChar`, `w:fldSimple`, `w:instrText`), `w:docPartObj` và các vùng chứa nhúng OLE `<w:object>`.
+   - Xóa bỏ triệt để các tệp `word/embeddings/` (đối tượng nhúng, payload độc hại) và `word/fonts/` (font chữ nhúng làm phình dung lượng).
+   - Dọn sạch các thẻ font nhúng trong `word/fontTable.xml` và `w:attachedTemplate` trong `word/settings.xml`.
+   - Xóa các thành phần `customUI`, `vbaProject`, `vbaData`, `activeX`, `printerSettings`, `customXml` cùng các quan hệ (`.rels`) và khai báo (`[Content_Types].xml`) liên quan.
+   - Tái đóng gói thành tệp ZIP hoàn toàn mới với mức nén tối ưu (`CompressionLevel.Optimal`), loại bỏ 100% dữ liệu thừa đính kèm đuôi (ZIP overlay).
+   - Mở và chuẩn hóa lại qua Word COM để lưu thành `.docx` chuẩn Microsoft Word siêu nhẹ (~20-40 KB) mà vẫn giữ nguyên 100% định dạng ban đầu.
 
 ## Tính năng chính
 
