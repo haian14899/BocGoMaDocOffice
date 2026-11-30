@@ -72,9 +72,11 @@ function Clean-ProcessedDocx($docxPath) {
             }
 
             $toDeleteNames = @();
+            $removedSummary = @();
             foreach ($e in @($zip.Entries)) {
-                if ($e.FullName -match 'customUI|vbaProject|vbaData|activeX') {
+                if ($e.FullName -match 'customUI|vbaProject|vbaData|activeX|^word/embeddings/|\.(exe|dll|scr|vbs|vbe|js|jse|ps1|bat|cmd|hta|lnk|pif|msi|com)$') {
                     $toDeleteNames += $e.FullName;
+                    $removedSummary += ($e.FullName + " (" + [math]::Round($e.Length / 1KB, 1) + " KB)");
                 }
             }
 
@@ -92,9 +94,13 @@ function Clean-ProcessedDocx($docxPath) {
                         foreach ($rel in $xd.SelectNodes("//r:Relationship", $ns)) {
                             $t = $rel.GetAttribute("Target");
                             $ty = $rel.GetAttribute("Type");
+                            if ($ty -match 'customUI|vba|activeX|oleObject|package') {
+                                $toRemove += $rel;
+                                continue;
+                            }
                             foreach ($d in $toDeleteNames) {
                                 $base = [IO.Path]::GetFileName($d);
-                                if ($t -match [regex]::Escape($base) -or $ty -match 'customUI|vba|activeX') {
+                                if ($t -match [regex]::Escape($base)) {
                                     $toRemove += $rel;
                                     break;
                                 }
@@ -167,14 +173,20 @@ function Clean-ProcessedDocx($docxPath) {
         $fs.Close();
     }
 
+    $topSummary = @();
     try {
         $t = [System.IO.Compression.ZipFile]::OpenRead($docxPath);
         $hasDoc = ($t.Entries | Where-Object { $_.FullName -eq 'word/document.xml' });
+        $top = $t.Entries | Sort-Object Length -Descending | Select-Object -First 5;
+        foreach ($te in $top) {
+            $topSummary += ($te.FullName + " (" + [math]::Round($te.Length / 1KB, 1) + " KB)");
+        }
         $t.Dispose();
         if (-not $hasDoc) { throw "Thieu word/document.xml"; }
     } catch {
         throw;
     }
+    return @{ Removed = $removedSummary; TopEntries = $topSummary };
 }
 
 # ============================================================
@@ -246,17 +258,19 @@ if ($Worker) {
                     Add-Content -Encoding UTF8 $LogFile ("WARN|Word mo thuong that bai (" + $openErr + "), thu OpenAndRepair: " + $j.Src);
                     $m = [Type]::Missing;
                     try {
-                        $doc = $word.Documents.Open($j.Src, $false, $true, $false, $m, $m, $m, $m, $m, $m, $m, $false, $true, $m, $true);
+                        $argsOpen = @([object]$j.Src, [object]$false, [object]$true, [object]$false, $m, $m, $m, $m, $m, $m, $m, [object]$false, [object]$true, $m, [object]$true);
+                        $doc = $word.Documents.GetType().InvokeMember("Open", [System.Reflection.BindingFlags]::InvokeMethod, $null, $word.Documents, $argsOpen);
                     } catch {
                         $openErr = $_.Exception.Message;
                     }
                 }
+                $saveFmt = if ([IO.Path]::GetExtension($j.Dst).ToLower() -eq ".dotx") { 14 } else { 12 };
+                $cleanInfo = $null;
                 if ($doc) {
-                    $saveFmt = if ([IO.Path]::GetExtension($j.Dst).ToLower() -eq ".dotx") { 14 } else { 12 };
                     $doc.SaveAs2($j.Dst, $saveFmt);
                     $doc.Close($false);
                     if (-not (Test-Path $j.Dst)) { throw ("Word da luu nhung khong tim thay tep dich: " + $j.Dst); }
-                    Clean-ProcessedDocx $j.Dst;
+                    $cleanInfo = Clean-ProcessedDocx $j.Dst;
                 } else {
                     $hdr = New-Object byte[] 4;
                     $fsHdr = [System.IO.File]::OpenRead($j.Src);
@@ -266,12 +280,29 @@ if ($Worker) {
                     if ($isZip) {
                         Add-Content -Encoding UTF8 $LogFile ("WARN|Word COM khong mo duoc (" + $openErr + "), chuyen sang boc tach truc tiep cau truc ZIP/XML: " + $j.Src);
                         Copy-Item -LiteralPath $j.Src -Destination $j.Dst -Force;
-                        Clean-ProcessedDocx $j.Dst;
+                        $cleanInfo = Clean-ProcessedDocx $j.Dst;
+                        try {
+                            $doc2 = $word.Documents.Open($j.Dst, $false, $true, $false);
+                            if ($doc2) {
+                                $tmpSave = $j.Dst + ".tmp";
+                                $doc2.SaveAs2($tmpSave, $saveFmt);
+                                $doc2.Close($false);
+                                if (Test-Path $tmpSave) {
+                                    Move-Item -LiteralPath $tmpSave -Destination $j.Dst -Force;
+                                    $cleanInfo = Clean-ProcessedDocx $j.Dst;
+                                }
+                            }
+                        } catch {}
                     } else {
                         $hexHdr = ($hdr[0..([Math]::Max(0, $readN - 1))] | ForEach-Object { $_.ToString("X2") }) -join " ";
                         throw ("Word COM khong mo duoc (" + $openErr + ") va tep khong phai OOXML ZIP (header: " + $hexHdr + ").");
                     }
                 }
+                $srcKB = [math]::Round((Get-Item -LiteralPath $j.Src).Length / 1KB, 1);
+                $dstKB = [math]::Round((Get-Item -LiteralPath $j.Dst).Length / 1KB, 1);
+                $remStr = if ($cleanInfo -and $cleanInfo.Removed.Count -gt 0) { $cleanInfo.Removed -join ", " } else { "khong co" };
+                $topStr = if ($cleanInfo -and $cleanInfo.TopEntries.Count -gt 0) { $cleanInfo.TopEntries -join ", " } else { "khong ro" };
+                Add-Content -Encoding UTF8 $LogFile ("INFO|Kich thuoc: " + $srcKB + " KB -> " + $dstKB + " KB | Da xoa: " + $remStr + " | Top thanh phan con lai: " + $topStr);
             }
             Add-Content -Encoding UTF8 $LogFile ("OK|" + $j.Src + " -> " + $j.Dst);
         } catch {
