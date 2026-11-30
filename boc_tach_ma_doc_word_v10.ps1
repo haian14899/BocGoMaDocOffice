@@ -177,7 +177,8 @@ function Clean-ProcessedDocx($docxPath) {
 if ($Worker) {
     $jobs = @(Get-Content -Raw -Encoding UTF8 $JobsFile | ConvertFrom-Json);
     $word = $null; $excel = $null; $ppt = $null;
-    try { $word = New-Object -ComObject Word.Application; } catch {}
+    $wordErr = ""; $excelErr = ""; $pptErr = "";
+    try { $word = New-Object -ComObject Word.Application; } catch { $wordErr = $_.Exception.Message; }
     if ($word) {
         $word.Visible = $false;
         $word.DisplayAlerts = 0;
@@ -186,15 +187,26 @@ if ($Worker) {
         try { $word.Options.UpdateLinksAtOpen = $false; } catch {}
         try { $word.Options.SavePropertiesPrompt = $false; } catch {}
         try { $word.Options.ConfirmConversions = $false; } catch {}
+        Add-Content -Encoding UTF8 $LogFile "INFO|Da khoi tao Microsoft Word COM.";
+    } else {
+        Add-Content -Encoding UTF8 $LogFile ("WARN|Khong khoi tao duoc Word COM: " + $wordErr);
     }
-    try { $excel = New-Object -ComObject Excel.Application; } catch {}
+    try { $excel = New-Object -ComObject Excel.Application; } catch { $excelErr = $_.Exception.Message; }
     if ($excel) {
         $excel.Visible = $false;
         $excel.DisplayAlerts = $false;
         try { $excel.AutomationSecurity = 3; } catch {}
         try { $excel.ScreenUpdating = $false; } catch {}
+        Add-Content -Encoding UTF8 $LogFile "INFO|Da khoi tao Microsoft Excel COM.";
+    } elseif ($excelErr) {
+        Add-Content -Encoding UTF8 $LogFile ("WARN|Khong khoi tao duoc Excel COM: " + $excelErr);
     }
-    try { $ppt = New-Object -ComObject PowerPoint.Application; } catch {}
+    try { $ppt = New-Object -ComObject PowerPoint.Application; } catch { $pptErr = $_.Exception.Message; }
+    if ($ppt) {
+        Add-Content -Encoding UTF8 $LogFile "INFO|Da khoi tao Microsoft PowerPoint COM.";
+    } elseif ($pptErr) {
+        Add-Content -Encoding UTF8 $LogFile ("WARN|Khong khoi tao duoc PowerPoint COM: " + $pptErr);
+    }
 
     foreach ($j in $jobs) {
         try {
@@ -204,22 +216,31 @@ if ($Worker) {
             }
             $ext = [IO.Path]::GetExtension($j.Src).ToLower();
             if ($ext -eq ".xlsm" -or $ext -eq ".xltm") {
+                if (-not $excel) { throw ("Chua khoi tao duoc Excel COM: " + $excelErr); }
                 $wb = $excel.Workbooks.Open($j.Src, $false, $true);
+                if (-not $wb) { throw "Excel khong mo duoc tep (Protected View hoac tep loi/co mat khau)."; }
                 $wb.SaveAs($j.Dst, 51);
                 $wb.Close($false);
             } elseif ($ext -eq ".pptm" -or $ext -eq ".potm") {
+                if (-not $ppt) { throw ("Chua khoi tao duoc PowerPoint COM: " + $pptErr); }
                 $pres = $ppt.Presentations.Open($j.Src, $true, $true, $false);
+                if (-not $pres) { throw "PowerPoint khong mo duoc tep (Protected View hoac tep loi/co mat khau)."; }
                 $pres.SaveAs($j.Dst, 24);
                 $pres.Close();
             } else {
+                if (-not $word) { throw ("Chua khoi tao duoc Word COM: " + $wordErr); }
                 $doc = $word.Documents.Open($j.Src, $false, $true, $false);
+                if (-not $doc) { throw "Word khong mo duoc tep (Protected View, file dang mo, hoac tep loi/co mat khau)."; }
                 $doc.SaveAs2($j.Dst, 12);
                 $doc.Close($false);
+                if (-not (Test-Path $j.Dst)) { throw ("Word da luu nhung khong tim thay tep dich: " + $j.Dst); }
                 Clean-ProcessedDocx $j.Dst;
             }
-            Add-Content -Encoding UTF8 $LogFile ("OK|" + $j.Src);
+            Add-Content -Encoding UTF8 $LogFile ("OK|" + $j.Src + " -> " + $j.Dst);
         } catch {
-            Add-Content -Encoding UTF8 $LogFile ("LOI|" + $j.Src + " :: " + $_.Exception.Message);
+            $errMsg = $_.Exception.Message;
+            if ($_.ScriptStackTrace) { $errMsg += " | " + ($_.ScriptStackTrace -replace "`r?`n", " "); }
+            Add-Content -Encoding UTF8 $LogFile ("LOI|" + $j.Src + " :: " + $errMsg);
             try {
                 if ($word) {
                     foreach ($d in @($word.Documents)) {
@@ -431,7 +452,7 @@ $Window.FindName("LblSectionDir").Text = "Thư mục nguồn và thư mục lưu
 $Window.FindName("LblSrc").Text = "Thư mục file nghi nhiễm";
 $Window.FindName("LblDst").Text = "Thư mục lưu file sạch";
 $Window.FindName("LblScope").Text = "Phạm vi bóc tách";
-$Window.FindName("LblTechNote").Text = "Cơ chế V10: Bóc tách toàn bộ vbaProject.bin, customUI, activeX, MACROBUTTON ở document + header/footer — mở file lên an toàn tuyệt đối, không ghi file log vào thư mục đích.";
+$Window.FindName("LblTechNote").Text = "Cơ chế V10: Bóc tách toàn bộ vbaProject.bin, customUI, activeX, MACROBUTTON ở document + header/footer — xuất file log chi tiết vào thư mục đích.";
 $Window.FindName("LblListTitle").Text = "Danh sách file cần bóc tách và nhật ký xử lý";
 $Window.FindName("LblFooter1").Text = "Liên hệ hỗ trợ: Anh Thái  •  Phòng Tham mưu  •  CATP Quảng Ninh • Hỗ trợ kỹ thuật hệ thống";
 $Window.FindName("LblFooter2").Text = "Lưu ý: Luôn chạy bóc tách từ file .docm GỐC. Không chạy lại từ thư mục _DOCX_SẠCH.";
@@ -458,13 +479,17 @@ $BtnOpenDst.Content = "Mở thư mục sạch";
 $LblCount.Text = "Chưa quét.";
 $LblStatus.Text = "Sẵn sàng.";
 
-$script:Files = @(); $script:WorkerProc = $null; $script:LogFile = ""; $script:JobsFile = "";
+$script:Files = @(); $script:WorkerProc = $null; $script:LogFile = ""; $script:JobsFile = ""; $script:ResultLogFile = "";
 $script:Total = 0; $script:Seen = 0; $script:OkCount = 0; $script:FailList = @();
 $script:StartTime = $null; $script:Timer = $null; $script:CurrentFile = "";
 
 function Write-Log($msg) {
-    $TxtLog.AppendText("[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg + $NL);
+    $line = "[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg;
+    $TxtLog.AppendText($line + $NL);
     $TxtLog.ScrollToEnd();
+    if ($script:ResultLogFile) {
+        try { Add-Content -Encoding UTF8 $script:ResultLogFile $line; } catch {}
+    }
 }
 
 function Pick-Folder($textbox) {
@@ -565,7 +590,16 @@ $BtnStart.Add_Click({
     $runId = [Guid]::NewGuid().ToString("N").Substring(0,8);
     $script:JobsFile = Join-Path $env:TEMP ("docm_jobs_" + $runId + ".json");
     $script:LogFile = Join-Path $env:TEMP ("docm_log_" + $runId + ".log");
+    $script:ResultLogFile = Join-Path $dstRoot ("boc_tach_log_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".txt");
     if (Test-Path $script:LogFile) { Remove-Item $script:LogFile -Force; }
+    @(
+        "=== NHAT KY BOC TACH MA DOC OFFICE ===",
+        ("Thoi gian: " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss")),
+        ("Thu muc nguon: " + $srcRoot),
+        ("Thu muc dich: " + $dstRoot),
+        ("Tong so tep can xu ly: " + $script:Total),
+        "----------------------------------------"
+    ) | Out-File -Encoding UTF8 $script:ResultLogFile;
     ConvertTo-Json -InputObject @($jobs) -Depth 3 | Out-File -Encoding UTF8 $script:JobsFile;
 
     $script:Seen = 0; $script:OkCount = 0; $script:FailList = @(); $script:StartTime = Get-Date;
@@ -596,10 +630,18 @@ $BtnStart.Add_Click({
             $lines = @(Get-Content $script:LogFile -Encoding UTF8 -ErrorAction SilentlyContinue);
             for ($i = $script:Seen; $i -lt $lines.Count; $i++) {
                 $line = [string]$lines[$i]; $script:Seen++;
-                if ($line -like "OK|*") {
+                if ($line -like "INFO|*") {
+                    Write-Log ("INFO: " + $line.Substring(5));
+                }
+                elseif ($line -like "WARN|*") {
+                    Write-Log ("CẢNH BÁO: " + $line.Substring(5));
+                }
+                elseif ($line -like "OK|*") {
                     $script:OkCount++;
-                    Write-Log ("ĐÃ LÀM SẠCH: " + [IO.Path]::GetFileName($line.Substring(3)));
-                    $script:CurrentFile = $line.Substring(3);
+                    $detail = $line.Substring(3);
+                    $srcOnly = ($detail -split " -> ")[0];
+                    Write-Log ("ĐÃ LÀM SẠCH: " + $detail);
+                    $script:CurrentFile = $srcOnly;
                 }
                 elseif ($line -like "LOI|*") {
                     $script:FailList += $line.Substring(4);
@@ -608,10 +650,12 @@ $BtnStart.Add_Click({
                 elseif ($line -like "DONE|*") {
                     $script:Timer.Stop();
                     $elapsed = (Get-Date) - $script:StartTime;
-                    $LblCount.Text = "HOÀN TẤT: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " | Sạch: " + $script:OkCount + " | Lỗi: " + $script:FailList.Count + " | " + [int]$elapsed.TotalSeconds + "s";
+                    $summary = "HOÀN TẤT: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " | Sạch: " + $script:OkCount + " | Lỗi: " + $script:FailList.Count + " | " + [int]$elapsed.TotalSeconds + "s";
+                    $LblCount.Text = $summary;
+                    Write-Log $summary;
                     $LblStatus.Text = "Hoàn tất bóc tách.";
                     $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
-                    [System.Windows.MessageBox]::Show("Hoàn tất bóc tách: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " file" + $NL + "Đã làm sạch: " + $script:OkCount + $NL + "Lỗi: " + $script:FailList.Count + $NL + "Thư mục đích chỉ chứa file sạch, không có file log.", "Hoàn tất") | Out-Null;
+                    [System.Windows.MessageBox]::Show("Hoàn tất bóc tách: " + ($script:OkCount + $script:FailList.Count) + "/" + $script:Total + " file" + $NL + "Đã làm sạch: " + $script:OkCount + $NL + "Lỗi: " + $script:FailList.Count + $NL + "File log chi tiết: " + $script:ResultLogFile, "Hoàn tất") | Out-Null;
                     return;
                 }
             }

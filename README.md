@@ -37,7 +37,7 @@ Công cụ cung cấp 3 chế độ phạm vi bóc tách:
   - Bỏ qua các tệp đã bóc tách trước đó.
   - Giữ nguyên cấu trúc thư mục gốc ở thư mục đích.
 - **Xử lý nền mượt mà:** Chạy tiến trình `-Worker` riêng biệt, hiển thị thanh tiến trình, tốc độ xử lý (`file/s`), thời gian ước tính còn lại (ETA) và nhật ký theo thời gian thực.
-- **An toàn & sạch sẽ:** Không ghi tệp log vào thư mục đích (tệp tạm và log được lưu trong `%TEMP%`); có nút **Dừng** để ngắt Worker và tiến trình `WINWORD` khi cần.
+- **An toàn & minh bạch:** Xuất tệp nhật ký chi tiết (`boc_tach_log_YYYYMMDD_HHMMSS.txt`) vào thư mục đích để tiện theo dõi và chẩn đoán lỗi; có nút **Dừng** để ngắt Worker và tiến trình `WINWORD` khi cần.
 
 ## Yêu cầu hệ thống
 
