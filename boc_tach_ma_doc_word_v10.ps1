@@ -182,6 +182,146 @@ function Clean-WordFile($srcDocm, $dstDocx) {
     return @{ Removed = $removedSummary; TopEntries = $topSummary };
 }
 
+function Clean-ExcelFile($srcXls, $dstXlsx) {
+    $tempCleanZip = $dstXlsx + ".tmp_clean_" + [Guid]::NewGuid().ToString("N") + ".zip";
+    $removedSummary = @();
+    $topSummary = @();
+
+    $srcZip = [System.IO.Compression.ZipFile]::OpenRead($srcXls);
+    try {
+        $toDelete = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase);
+        foreach ($e in $srcZip.Entries) {
+            $name = $e.FullName;
+            if ($name -match 'customUI|vbaProject|vbaData|activeX|^xl/embeddings/|^xl/printerSettings/|^xl/macrosheets/|^customXml/|\.(exe|dll|scr|vbs|vbe|js|jse|ps1|bat|cmd|hta|lnk|pif|msi|com|bin|dat|cab|iso|jar)$') {
+                $toDelete.Add($name) | Out-Null;
+                $removedSummary += ($name + " (" + [math]::Round($e.Length / 1KB, 1) + " KB)");
+            }
+        }
+
+        $dstZip = [System.IO.Compression.ZipFile]::Open($tempCleanZip, [System.IO.Compression.ZipArchiveMode]::Create);
+        try {
+            foreach ($e in $srcZip.Entries) {
+                $name = $e.FullName;
+                if ($toDelete.Contains($name)) { continue; }
+
+                if ($name -match '^xl/[^/]+\.xml$' -or $name -match '^xl/worksheets/[^/]+\.xml$' -or $name -match '\.rels$' -or $name -eq '[Content_Types].xml') {
+                    $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8);
+                    $xml = $sr.ReadToEnd();
+                    $sr.Close();
+
+                    if ($name -eq 'xl/workbook.xml') {
+                        $xml = [regex]::Replace($xml, '(?s)<sheet\b[^>]*\btype="(macro|dialog)"[^>]*/>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<sheet\b[^>]*\btype="(macro|dialog)"[^>]*>.*?</sheet>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<definedName\b[^>]*name="(Auto_Open|Auto_Close|Auto_Activate|Auto_Deactivate)"[^>]*>.*?</definedName>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<workbookProtection\b[^>]*/>', '');
+                    }
+                    elseif ($name -match '^xl/worksheets/[^/]+\.xml$') {
+                        $xml = [regex]::Replace($xml, '(?s)<legacyDrawing\b[^>]*/>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<legacyDrawingHF\b[^>]*/>', '');
+                        $xml = [regex]::Replace($xml, '(?s)<oleObjects\b[^>]*>.*?</oleObjects>', '');
+                    }
+                    elseif ($name -match '\.rels$') {
+                        try {
+                            $xd = Get-XmlDoc $xml;
+                            $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
+                            $ns.AddNamespace("r", "http://schemas.openxmlformats.org/package/2006/relationships");
+                            $toRemoveNodes = @();
+                            foreach ($rel in $xd.SelectNodes("//r:Relationship", $ns)) {
+                                $t = $rel.GetAttribute("Target");
+                                $ty = $rel.GetAttribute("Type");
+                                if ($ty -match 'customUI|vba|activeX|oleObject|package|xlMacrosheet|printerSettings') {
+                                    $toRemoveNodes += $rel;
+                                    continue;
+                                }
+                                foreach ($d in $toDelete) {
+                                    $base = [IO.Path]::GetFileName($d);
+                                    if ($t -match [regex]::Escape($base) -or $t -match [regex]::Escape($d)) {
+                                        $toRemoveNodes += $rel;
+                                        break;
+                                    }
+                                }
+                            }
+                            foreach ($rel in $toRemoveNodes) {
+                                $rel.ParentNode.RemoveChild($rel) | Out-Null;
+                            }
+                            $xml = $xd.OuterXml;
+                        } catch {}
+                    }
+                    elseif ($name -eq '[Content_Types].xml') {
+                        try {
+                            $xd = Get-XmlDoc $xml;
+                            $ns = New-Object System.Xml.XmlNamespaceManager($xd.NameTable);
+                            $ns.AddNamespace("c", "http://schemas.openxmlformats.org/package/2006/content-types");
+                            $toRemoveNodes = @();
+                            foreach ($o in $xd.SelectNodes("//c:Override", $ns)) {
+                                $pn = $o.GetAttribute("PartName");
+                                $ctAttr = $o.GetAttribute("ContentType");
+                                if ($ctAttr -eq 'application/vnd.ms-excel.sheet.macroEnabled.main+xml') {
+                                    $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml");
+                                } elseif ($ctAttr -eq 'application/vnd.ms-excel.template.macroEnabled.main+xml') {
+                                    $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml");
+                                } elseif ($ctAttr -eq 'application/vnd.ms-excel.addin.macroEnabled.main+xml') {
+                                    $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml");
+                                }
+                                foreach ($d in $toDelete) {
+                                    $cleanD = "/" + $d.TrimStart('/');
+                                    if ($pn -eq $cleanD -or $pn -match [regex]::Escape([IO.Path]::GetFileName($d)) -or $pn -match 'customUI|vba|activeX|macrosheet|printerSettings') {
+                                        $toRemoveNodes += $o;
+                                        break;
+                                    }
+                                }
+                            }
+                            foreach ($o in $toRemoveNodes) {
+                                $o.ParentNode.RemoveChild($o) | Out-Null;
+                            }
+                            foreach ($d in $xd.SelectNodes("//c:Default", $ns)) {
+                                $ext = $d.GetAttribute("Extension");
+                                if ($ext -match '^(bin)$') {
+                                    $d.ParentNode.RemoveChild($d) | Out-Null;
+                                }
+                            }
+                            $xml = $xd.OuterXml;
+                        } catch {}
+                    }
+
+                    $ne = $dstZip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal);
+                    $sw = New-Object System.IO.StreamWriter($ne.Open(), [System.Text.Encoding]::UTF8);
+                    $sw.Write($xml);
+                    $sw.Close();
+                } else {
+                    $ne = $dstZip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal);
+                    $s1 = $e.Open();
+                    $s2 = $ne.Open();
+                    $s1.CopyTo($s2);
+                    $s2.Close();
+                    $s1.Close();
+                }
+            }
+        } finally {
+            $dstZip.Dispose();
+        }
+    } finally {
+        $srcZip.Dispose();
+    }
+
+    try {
+        $verifyZip = [System.IO.Compression.ZipFile]::OpenRead($tempCleanZip);
+        $hasDoc = ($verifyZip.Entries | Where-Object { $_.FullName -eq 'xl/workbook.xml' });
+        $top = $verifyZip.Entries | Sort-Object Length -Descending | Select-Object -First 5;
+        foreach ($te in $top) {
+            $topSummary += ($te.FullName + " (" + [math]::Round($te.Length / 1KB, 1) + " KB)");
+        }
+        $verifyZip.Dispose();
+        if (-not $hasDoc) { throw "Tep sau khi loc thieu xl/workbook.xml"; }
+    } catch {
+        if (Test-Path $tempCleanZip) { Remove-Item $tempCleanZip -Force -ErrorAction SilentlyContinue; }
+        throw;
+    }
+
+    Move-Item -LiteralPath $tempCleanZip -Destination $dstXlsx -Force;
+    return @{ Removed = $removedSummary; TopEntries = $topSummary };
+}
+
 # ============================================================
 # TIEN TRINH WORKER CHAY NGAM
 # ============================================================
@@ -209,27 +349,69 @@ if ($Worker) {
                 New-Item -ItemType Directory -Path $dir -Force | Out-Null;
             }
             $ext = [IO.Path]::GetExtension($srcFile).ToLower();
-            if ($ext -eq ".xlsm" -or $ext -eq ".xltm") {
-                if (-not $excel) { throw ("Chua khoi tao duoc Excel COM: " + $excelErr); }
-                $wb = $excel.Workbooks.Open($srcFile, $false, $true);
-                if (-not $wb) { throw "Excel khong mo duoc tep (Protected View hoac tep loi/co mat khau)."; }
-                $wb.SaveAs($dstFile, 51);
-                $wb.Close($false);
-            } elseif ($ext -eq ".pptm" -or $ext -eq ".potm") {
-                if (-not $ppt) { throw ("Chua khoi tao duoc PowerPoint COM: " + $pptErr); }
+            $isExcel = ($ext -in @(".xlsm", ".xltm", ".xlam", ".xlsb", ".xls", ".xla"));
+            $isWord = ($ext -in @(".docm", ".dotm", ".doc"));
+            $isPpt = ($ext -in @(".pptm", ".potm", ".ppsm", ".ppam"));
+
+            $cleanInfo = $null;
+            $hdr = New-Object byte[] 4;
+            $fsHdr = [System.IO.File]::OpenRead($srcFile);
+            $readN = $fsHdr.Read($hdr, 0, 4);
+            $fsHdr.Close();
+            $isZip = ($readN -ge 2 -and $hdr[0] -eq 0x50 -and $hdr[1] -eq 0x4B);
+
+            if ($isExcel) {
+                # XU LY TEP EXCEL
+                $isOoxmlZip = $false;
+                if ($isZip) {
+                    try {
+                        $chk = [System.IO.Compression.ZipFile]::OpenRead($srcFile);
+                        $isOoxmlZip = [bool]($chk.Entries | Where-Object { $_.FullName -eq 'xl/workbook.xml' });
+                        $chk.Dispose();
+                    } catch {}
+                }
+
+                if ($isOoxmlZip) {
+                    # Boc tach truc tiep cau truc OOXML ZIP/XML (xlsm, xltm, xlam) - loai bo 100% macro VBA va XLM 4.0 ma khong can bat Excel
+                    $cleanInfo = Clean-ExcelFile $srcFile $dstFile;
+                } else {
+                    # Tep binary (.xls, .xlsb, .xla): Chuyen doi qua Excel COM sang .xlsx roi lam sach tiep
+                    if (-not $excel) {
+                        try {
+                            $excel = New-Object -ComObject Excel.Application;
+                            $excel.Visible = $false;
+                            $excel.DisplayAlerts = $false;
+                            try { $excel.AutomationSecurity = 3; } catch {}
+                        } catch { throw ("Khong khoi tao duoc Excel COM: " + $_.Exception.Message); }
+                    }
+                    $wb = $excel.Workbooks.Open($srcFile, $false, $true);
+                    if (-not $wb) { throw "Excel khong the mo tep (Protected View, co mat khau hoac tep hong)."; }
+                    $wb.SaveAs($dstFile, 51); # 51 = xlOpenXMLWorkbook (.xlsx) - Excel tu dong bo toan bo VBA Macro
+                    $wb.Close($false);
+                    $cleanInfo = Clean-ExcelFile $dstFile $dstFile;
+                }
+
+                $srcKB = [math]::Round((Get-Item -LiteralPath $srcFile).Length / 1KB, 1);
+                $dstKB = [math]::Round((Get-Item -LiteralPath $dstFile).Length / 1KB, 1);
+                $remStr = if ($cleanInfo -and $cleanInfo.Removed.Count -gt 0) { $cleanInfo.Removed -join ", " } else { "khong co" };
+                $topStr = if ($cleanInfo -and $cleanInfo.TopEntries.Count -gt 0) { $cleanInfo.TopEntries -join ", " } else { "khong ro" };
+                Add-Content -Encoding UTF8 $LogFile ("INFO|Excel: " + $srcKB + " KB -> " + $dstKB + " KB | Da xoa: " + $remStr + " | Top thanh phan: " + $topStr);
+            } elseif ($isPpt) {
+                # XU LY TEP POWERPOINT
+                if (-not $ppt) {
+                    try {
+                        $ppt = New-Object -ComObject PowerPoint.Application;
+                    } catch { throw ("Chua khoi tao duoc PowerPoint COM: " + $pptErr); }
+                }
                 $pres = $ppt.Presentations.Open($srcFile, $true, $true, $false);
                 if (-not $pres) { throw "PowerPoint khong mo duoc tep (Protected View hoac tep loi/co mat khau)."; }
                 $pres.SaveAs($dstFile, 24);
                 $pres.Close();
+                $srcKB = [math]::Round((Get-Item -LiteralPath $srcFile).Length / 1KB, 1);
+                $dstKB = [math]::Round((Get-Item -LiteralPath $dstFile).Length / 1KB, 1);
+                Add-Content -Encoding UTF8 $LogFile ("INFO|PowerPoint: " + $srcKB + " KB -> " + $dstKB + " KB");
             } else {
-                # Word (.docm, .dotm):
-                $cleanInfo = $null;
-                $hdr = New-Object byte[] 4;
-                $fsHdr = [System.IO.File]::OpenRead($srcFile);
-                $readN = $fsHdr.Read($hdr, 0, 4);
-                $fsHdr.Close();
-                $isZip = ($readN -ge 2 -and $hdr[0] -eq 0x50 -and $hdr[1] -eq 0x4B);
-
+                # XU LY TEP WORD (.docm, .dotm, .doc)
                 if ($isZip) {
                     # Boc tach truc tiep cau truc OOXML ZIP/XML:
                     # Loai bo triet de macro, vbaProject, embeddings, fonts, overlay ma khong can khoi dong Word COM
@@ -257,7 +439,7 @@ if ($Worker) {
                 $dstKB = [math]::Round((Get-Item -LiteralPath $dstFile).Length / 1KB, 1);
                 $remStr = if ($cleanInfo -and $cleanInfo.Removed.Count -gt 0) { $cleanInfo.Removed -join ", " } else { "khong co" };
                 $topStr = if ($cleanInfo -and $cleanInfo.TopEntries.Count -gt 0) { $cleanInfo.TopEntries -join ", " } else { "khong ro" };
-                Add-Content -Encoding UTF8 $LogFile ("INFO|Kich thuoc: " + $srcKB + " KB -> " + $dstKB + " KB | Da xoa: " + $remStr + " | Top thanh phan: " + $topStr);
+                Add-Content -Encoding UTF8 $LogFile ("INFO|Word: " + $srcKB + " KB -> " + $dstKB + " KB | Da xoa: " + $remStr + " | Top thanh phan: " + $topStr);
             }
             Add-Content -Encoding UTF8 $LogFile ("OK|" + $srcFile + " -> " + $dstFile);
         } catch {
@@ -409,10 +591,11 @@ $Xaml = @"
           <StackPanel>
             <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
               <TextBlock Name="LblScope" Text="Pham vi boc tach" Foreground="#334155" VerticalAlignment="Center" Margin="0,0,8,0"/>
-              <ComboBox Name="CboFormat" Width="400" SelectedIndex="0">
-                <ComboBoxItem Content="Word: .docm -> .docx  +  .dotm -> .dotx"/>
-                <ComboBoxItem Content="Word + Excel + PowerPoint: docm/xlsm/pptm -> docx/xlsx/pptx"/>
-                <ComboBoxItem Content="Chi xu ly tep .docm -> .docx"/>
+              <ComboBox Name="CboFormat" Width="430" SelectedIndex="0">
+                <ComboBoxItem Content="Tat ca Office: Word (.docm) + Excel (.xlsm/.xls/.xlsb) + PPT (.pptm)"/>
+                <ComboBoxItem Content="Chi xu ly Excel: .xlsm, .xltm, .xlsb, .xls, .xla, .xlam -> .xlsx"/>
+                <ComboBoxItem Content="Chi xu ly Word: .docm -> .docx  +  .dotm -> .dotx"/>
+                <ComboBoxItem Content="Word + Excel: docm, xlsm, xlsb, xls -> docx, xlsx"/>
               </ComboBox>
             </StackPanel>
             <StackPanel Orientation="Horizontal">
@@ -464,21 +647,21 @@ $Xaml = @"
 $reader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($Xaml));
 $Window = [System.Windows.Markup.XamlReader]::Load($reader);
 
-$Window.Title = "Công cụ Bóc tách Mã độc trong File Word";
-$Window.FindName("LblMainTitle").Text = "Bóc tách mã độc trong file Word";
-$Window.FindName("LblSubTitle").Text = "Loại bỏ triệt để Macro VBA, Shellcode, customUI, Normal.dotm — giữ nguyên nội dung văn bản gốc";
+$Window.Title = "Công cụ Bóc tách Mã độc trong File Office (Word & Excel)";
+$Window.FindName("LblMainTitle").Text = "Bóc tách mã độc trong file Word & Excel";
+$Window.FindName("LblSubTitle").Text = "Loại bỏ triệt để Macro VBA, Shellcode, XLM Excel 4.0, customUI, OLE Embeddings — giữ nguyên bảng tính và nội dung gốc";
 $Window.FindName("LblUser").Text = "Anh Thái";
 $Window.FindName("LblDept").Text = "Phòng Tham mưu • CATP Quảng Ninh";
 $Window.FindName("LblChainHeader").Text = "Chuỗi lây nhiễm / Sơ đồ tấn công bị chặn đứng:";
-$Window.FindName("LblChainSteps").Text = "Mở file → Chạy shellcode → Nhiễm Normal.dotm → Lây sang file khác → Lây sang máy khác";
+$Window.FindName("LblChainSteps").Text = "Mở file → Chạy shellcode / macro → Lây nhiễm hệ thống → Lây sang file khác → Lây sang máy khác";
 $Window.FindName("LblSectionDir").Text = "Thư mục nguồn và thư mục lưu file sạch";
 $Window.FindName("LblSrc").Text = "Thư mục file nghi nhiễm";
 $Window.FindName("LblDst").Text = "Thư mục lưu file sạch";
 $Window.FindName("LblScope").Text = "Phạm vi bóc tách";
-$Window.FindName("LblTechNote").Text = "Cơ chế V10 Siêu Nhẹ: Bóc tách triệt để vbaProject, customUI, activeX, OLE embeddings, font nhúng, overlay — nén tối ưu, file sạch siêu nhẹ (~20-40 KB) và giữ 100% định dạng gốc.";
+$Window.FindName("LblTechNote").Text = "Cơ chế V10 Siêu Nhẹ: Bóc tách trực tiếp cấp cấu trúc OOXML ZIP/XML cho cả Word (.docm) và Excel (.xlsm/.xls/.xlsb), loại bỏ 100% macro VBA, XLM 4.0, payload nhúng OLE — file sạch siêu nhẹ và giữ 100% định dạng, công thức gốc.";
 $Window.FindName("LblListTitle").Text = "Danh sách file cần bóc tách và nhật ký xử lý";
 $Window.FindName("LblFooter1").Text = "Liên hệ hỗ trợ: Anh Thái  •  Phòng Tham mưu  •  CATP Quảng Ninh • Hỗ trợ kỹ thuật hệ thống";
-$Window.FindName("LblFooter2").Text = "Lưu ý: Luôn chạy bóc tách từ file .docm GỐC. Không chạy lại từ thư mục _DOCX_SẠCH.";
+$Window.FindName("LblFooter2").Text = "Lưu ý: Luôn chạy bóc tách từ file macro GỐC. Không chạy lại từ thư mục _FILE_SẠCH.";
 
 $TxtSrc = $Window.FindName("TxtSrc"); $TxtDst = $Window.FindName("TxtDst");
 $BtnSrc = $Window.FindName("BtnSrc"); $BtnDst = $Window.FindName("BtnDst");
@@ -491,13 +674,16 @@ $LstFiles = $Window.FindName("LstFiles"); $TxtLog = $Window.FindName("TxtLog"); 
 
 $BtnSrc.Content = "Chọn...";
 $BtnDst.Content = "Chọn...";
-$CboFormat.Items[2].Content = "Chỉ xử lý tệp .docm → .docx";
+$CboFormat.Items[0].Content = "Tất cả Office: Word (.docm) + Excel (.xlsm/.xls/.xlsb) + PPT (.pptm)";
+$CboFormat.Items[1].Content = "Chỉ xử lý Excel: .xlsm, .xltm, .xlsb, .xls, .xla, .xlam → .xlsx";
+$CboFormat.Items[2].Content = "Chỉ xử lý Word: .docm → .docx  +  .dotm → .dotx";
+$CboFormat.Items[3].Content = "Word + Excel: docm, xlsm, xlsb, xls → docx, xlsx";
 $ChkRecursive.Content = "Quét cả thư mục con";
 $ChkSkip.Content = "Bỏ qua file đã bóc tách rồi";
 $ChkKeepStruct.Content = "Giữ nguyên cấu trúc thư mục";
 $BtnScan.Content = "Quét file";
 $BtnStart.Content = "Bóc tách tất cả";
-$BtnStop.Content = "Dừng (tắt Word + Worker)";
+$BtnStop.Content = "Dừng (tắt Word/Excel + Worker)";
 $BtnOpenDst.Content = "Mở thư mục sạch";
 $LblCount.Text = "Chưa quét.";
 $LblStatus.Text = "Sẵn sàng.";
@@ -523,10 +709,26 @@ function Pick-Folder($textbox) {
 }
 
 function Get-Mapping {
+    $wordMap = @{ '.docm'='.docx'; '.dotm'='.dotx'; '.doc'='.docx' };
+    $excelMap = @{ '.xlsm'='.xlsx'; '.xltm'='.xltx'; '.xlam'='.xlsx'; '.xlsb'='.xlsx'; '.xls'='.xlsx'; '.xla'='.xlsx' };
+    $pptMap = @{ '.pptm'='.pptx'; '.potm'='.potx'; '.ppsm'='.ppsx'; '.ppam'='.pptx' };
+
     switch ($CboFormat.SelectedIndex) {
-        1 { return @{ '.docm'='.docx'; '.dotm'='.dotx'; '.xlsm'='.xlsx'; '.xltm'='.xltx'; '.pptm'='.pptx'; '.potm'='.potx' }; }
-        2 { return @{ '.docm'='.docx' }; }
-        default { return @{ '.docm'='.docx'; '.dotm'='.dotx' }; }
+        1 { return $excelMap; }
+        2 { return $wordMap; }
+        3 {
+            $h = @{};
+            foreach ($k in $wordMap.Keys) { $h[$k] = $wordMap[$k]; }
+            foreach ($k in $excelMap.Keys) { $h[$k] = $excelMap[$k]; }
+            return $h;
+        }
+        default {
+            $h = @{};
+            foreach ($k in $wordMap.Keys) { $h[$k] = $wordMap[$k]; }
+            foreach ($k in $excelMap.Keys) { $h[$k] = $excelMap[$k]; }
+            foreach ($k in $pptMap.Keys) { $h[$k] = $pptMap[$k]; }
+            return $h;
+        }
     }
 }
 
@@ -539,6 +741,8 @@ function Get-RelativePath($base, $full) {
 function Stop-Worker {
     try { if ($script:WorkerProc -and -not $script:WorkerProc.HasExited) { $script:WorkerProc.Kill(); } } catch {}
     try { Get-Process WINWORD -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; } catch {}
+    try { Get-Process EXCEL -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; } catch {}
+    try { Get-Process POWERPNT -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; } catch {}
     if ($script:Timer) { $script:Timer.Stop(); }
     $BtnStart.IsEnabled = $true; $BtnScan.IsEnabled = $true;
     $LblStatus.Text = "Đã dừng.";
@@ -546,7 +750,7 @@ function Stop-Worker {
 
 $BtnSrc.Add_Click({
     Pick-Folder $TxtSrc;
-    if ($TxtSrc.Text) { $TxtDst.Text = Join-Path $TxtSrc.Text "_DOCX_SẠCH"; }
+    if ($TxtSrc.Text) { $TxtDst.Text = Join-Path $TxtSrc.Text "_FILE_SẠCH"; }
 });
 $BtnDst.Add_Click({ Pick-Folder $TxtDst; });
 $BtnOpenDst.Add_Click({
@@ -555,7 +759,7 @@ $BtnOpenDst.Add_Click({
         Start-Process $TxtDst.Text;
     }
 });
-$BtnStop.Add_Click({ Stop-Worker; Write-Log "Đã bấm Dừng - đã tắt Worker + Word."; });
+$BtnStop.Add_Click({ Stop-Worker; Write-Log "Đã bấm Dừng - đã tắt Worker + Word/Excel."; });
 
 $BtnScan.Add_Click({
     if (-not (Test-Path $TxtSrc.Text)) {
@@ -569,7 +773,7 @@ $BtnScan.Add_Click({
     foreach ($f in $items) {
         if ($map.ContainsKey($f.Extension.ToLower())) {
             if ($f.Name -match "_SẠCH|_SACH") { continue; }
-            if ($f.FullName -match "_DOCX_SẠCH") { continue; }
+            if ($f.FullName -match "_DOCX_SẠCH|_FILE_SẠCH") { continue; }
             $script:Files += $f;
             $LstFiles.Items.Add($f.FullName) | Out-Null;
         }

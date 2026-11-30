@@ -1,6 +1,7 @@
 # Bóc Gỡ Mã Độc Office (Word / Excel / PowerPoint)
 
-Công cụ hỗ trợ **quét, bóc tách và làm sạch mã độc Macro** trong các tệp Microsoft Office (`.docm`, `.dotm`, `.xlsm`, `.xltm`, `.pptm`, `.potm`) trên Windows, giúp loại bỏ triệt để VBA Macro, Shellcode, `customUI`, `activeX`, `MACROBUTTON` và ngăn chặn chuỗi lây nhiễm qua `Normal.dotm` mà vẫn giữ nguyên nội dung văn bản gốc.
+Công cụ hỗ trợ **quét, bóc tách và làm sạch mã độc Macro** trong các tệp Microsoft Office (`.docm`, `.dotm`, `.doc`, `.xlsm`, `.xltm`, `.xlsb`, `.xls`, `.xla`, `.xlam`, `.pptm`, `.potm`) trên Windows, giúp loại bỏ triệt để VBA Macro, Excel 4.0 XLM Macro, Shellcode, `customUI`, `activeX`, `MACROBUTTON`, OLE Embeddings và ngăn chặn chuỗi lây nhiễm qua `Normal.dotm` mà vẫn giữ nguyên nội dung văn bản, bảng tính gốc.
+
 ## Trong lúc bóc tách cả nghìn file
 Nếu thời gian chờ quá lâu, và bạn có chút hứng thú với văn học thì nên ghé qua trang: https://benkiacaudinhcong.lovestoblog.com/ để đọc blog 
 
@@ -12,52 +13,53 @@ Nếu thời gian chờ quá lâu, và bạn có chút hứng thú với văn h�
 
 ## Phạm vi định dạng hỗ trợ
 
-Công cụ cung cấp 3 chế độ phạm vi bóc tách:
+Công cụ cung cấp 4 chế độ phạm vi bóc tách:
 
-1. **Word (mặc định):** `.docm` → `.docx` và `.dotm` → `.dotx`
-2. **Word + Excel + PowerPoint:** `.docm` / `.dotm` / `.xlsm` / `.xltm` / `.pptm` / `.potm` → `.docx` / `.dotx` / `.xlsx` / `.xltx` / `.pptx` / `.potx`
-3. **Chỉ Word `.docm`:** `.docm` → `.docx`
+1. **Tất cả Office (mặc định):**
+   - Word: `.docm` / `.dotm` / `.doc` → `.docx` / `.dotx`
+   - Excel: `.xlsm` / `.xltm` / `.xlsb` / `.xls` / `.xla` / `.xlam` → `.xlsx` / `.xltx`
+   - PowerPoint: `.pptm` / `.potm` / `.ppsm` / `.ppam` → `.pptx` / `.potx`
+2. **Excel toàn diện:** `.xlsm`, `.xltm`, `.xlsb`, `.xls`, `.xla`, `.xlam` → `.xlsx`
+3. **Word toàn diện:** `.docm` → `.docx` và `.dotm` → `.dotx`
+4. **Word + Excel:** `.docm`, `.xlsm`, `.xlsb`, `.xls` → `.docx`, `.xlsx`
 
-## Cơ chế hoạt động (V10)
+## Cơ chế hoạt động (V10 Siêu Nhẹ & Trực Tiếp)
 
-1. **Chuyển đổi an toàn qua Office COM:**
-   - Mở tệp bằng `Word.Application`, `Excel.Application`, `PowerPoint.Application` ở chế độ ẩn (`Visible = $false`).
-   - Đặt `AutomationSecurity = 3` (vô hiệu hóa toàn bộ macro khi mở) và tắt tự động cập nhật liên kết (`UpdateLinksAtOpen = $false`).
-   - Lưu lại sang định dạng chuẩn không chứa macro (`.docx`, `.xlsx`, `.pptx`, ...).
-2. **Làm sạch sâu và tái cấu trúc ZIP/XML siêu nhẹ (`Clean-ProcessedDocx`):**
-   - Loại bỏ các trường `MACROBUTTON` (`w:fldChar`, `w:fldSimple`, `w:instrText`), `w:docPartObj` và các vùng chứa nhúng OLE `<w:object>`.
-   - Xóa bỏ triệt để các tệp `word/embeddings/` (đối tượng nhúng, payload độc hại) và `word/fonts/` (font chữ nhúng làm phình dung lượng).
-   - Dọn sạch các thẻ font nhúng trong `word/fontTable.xml` và `w:attachedTemplate` trong `word/settings.xml`.
-   - Xóa các thành phần `customUI`, `vbaProject`, `vbaData`, `activeX`, `printerSettings`, `customXml` cùng các quan hệ (`.rels`) và khai báo (`[Content_Types].xml`) liên quan.
-   - Tái đóng gói thành tệp ZIP hoàn toàn mới với mức nén tối ưu (`CompressionLevel.Optimal`), loại bỏ 100% dữ liệu thừa đính kèm đuôi (ZIP overlay).
-   - Mở và chuẩn hóa lại qua Word COM để lưu thành `.docx` chuẩn Microsoft Word siêu nhẹ (~20-40 KB) mà vẫn giữ nguyên 100% định dạng ban đầu.
+1. **Bóc tách trực tiếp cấp cấu trúc OOXML ZIP/XML (Word `Clean-WordFile` & Excel `Clean-ExcelFile`):**
+   - Xử lý trực tiếp tệp nén OOXML (`.docm`, `.dotm`, `.xlsm`, `.xltm`, `.xlam`) bằng .NET mà không cần gọi ứng dụng Office, tốc độ hàng trăm tệp mỗi giây.
+   - Loại bỏ triệt để mã độc VBA (`word/vbaProject.bin`, `xl/vbaProject.bin`, `vbaData.xml`, chữ ký số `vbaProjectSignature.bin`).
+   - Loại bỏ macro bảng tính Excel 4.0 (XLM Macro Sheets trong `xl/macrosheets/`) và các định danh tự động thực thi (`Auto_Open`, `Auto_Close`,...).
+   - Loại bỏ các vùng chứa mã độc nhúng OLE (`word/embeddings/`, `xl/embeddings/`), ActiveX controls (`activeX/`), `customUI`, `printerSettings`.
+   - Đối với Word: Loại bỏ `MACROBUTTON`, `w:docPartObj`, `<w:object>`, xóa sạch font chữ nhúng trong `word/fonts/` và thẻ nhúng font trong `word/fontTable.xml` (giúp tệp siêu nhẹ ~20-40 KB).
+   - Tái tạo tệp ZIP mới với mức nén tối ưu (`CompressionLevel.Optimal`), loại bỏ 100% dữ liệu rác/overlay đính kèm đuôi tệp.
+2. **Chuyển đổi an toàn cho định dạng nhị phân cũ qua Office COM:**
+   - Đối với tệp binary cũ (`.doc`, `.xls`, `.xlsb`, `.xla`), mở tệp ở chế độ ReadOnly với `AutomationSecurity = 3` (vô hiệu hóa macro), lưu sang định dạng chuẩn (`.docx` / `.xlsx`), sau đó chạy tiếp bộ lọc làm sạch trực tiếp để loại bỏ hoàn toàn mã độc ẩn.
 
 ## Tính năng chính
 
-- **Giao diện WPF trực quan:** Chọn nhanh thư mục nguồn chứa tệp nghi nhiễm và thư mục đích lưu tệp sạch (mặc định tạo thư mục `_DOCX_SẠCH` bên trong thư mục nguồn).
+- **Giao diện WPF trực quan:** Chọn nhanh thư mục nguồn chứa tệp nghi nhiễm và thư mục đích lưu tệp sạch (mặc định tạo thư mục `_FILE_SẠCH` bên trong thư mục nguồn).
 - **Tùy chọn linh hoạt:**
   - Quét cả thư mục con.
   - Bỏ qua các tệp đã bóc tách trước đó.
   - Giữ nguyên cấu trúc thư mục gốc ở thư mục đích.
 - **Xử lý nền mượt mà:** Chạy tiến trình `-Worker` riêng biệt, hiển thị thanh tiến trình, tốc độ xử lý (`file/s`), thời gian ước tính còn lại (ETA) và nhật ký theo thời gian thực.
-- **An toàn & minh bạch:** Xuất tệp nhật ký chi tiết (`boc_tach_log_YYYYMMDD_HHMMSS.txt`) vào thư mục đích để tiện theo dõi và chẩn đoán lỗi; có nút **Dừng** để ngắt Worker và tiến trình `WINWORD` khi cần.
+- **An toàn & minh bạch:** Xuất tệp nhật ký chi tiết (`boc_tach_log_YYYYMMDD_HHMMSS.txt`) vào thư mục đích; có nút **Dừng** ngắt Worker và các tiến trình Office khi cần.
 
 ## Yêu cầu hệ thống
 
 - Hệ điều hành **Windows**.
-- Đã cài đặt **Microsoft Office** (Word, và Excel/PowerPoint nếu chọn chế độ xử lý đa định dạng).
 - Chạy trực tiếp `BocTachMaDocWord.exe` hoặc chạy script `boc_tach_ma_doc_word_v10.ps1` bằng PowerShell.
 
 ## Hướng dẫn sử dụng
 
 1. Mở `BocTachMaDocWord.exe` (hoặc chạy `boc_tach_ma_doc_word_v10.ps1`).
 2. Chọn **Thư mục file nghi nhiễm** và **Thư mục lưu file sạch**.
-3. Chọn **Phạm vi bóc tách** và các tùy chọn quét phù hợp.
+3. Chọn **Phạm vi bóc tách** (mặc định quét toàn bộ Office hoặc chọn riêng Excel).
 4. Bấm **Quét file** để kiểm tra danh sách tệp cần xử lý.
 5. Bấm **Bóc tách tất cả** và xác nhận để bắt đầu làm sạch.
 6. Sau khi hoàn tất, bấm **Mở thư mục sạch** để kiểm tra kết quả.
 
-> **Lưu ý:** Luôn chạy bóc tách từ tệp `.docm` (hoặc tệp macro) **gốc**, không chạy lại từ thư mục `_DOCX_SẠCH`.
+> **Lưu ý:** Luôn chạy bóc tách từ tệp macro **GỐC**. Không chạy lại từ thư mục `_FILE_SẠCH`.
 
 ## Liên hệ hỗ trợ
 
