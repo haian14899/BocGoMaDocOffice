@@ -117,7 +117,7 @@ function Clean-ProcessedDocx($docxPath) {
             }
 
             $ct = $zip.Entries | Where-Object { $_.FullName -eq '[Content_Types].xml' } | Select-Object -First 1;
-            if ($ct -and $toDeleteNames.Count -gt 0) {
+            if ($ct) {
                 $sr = New-Object System.IO.StreamReader($ct.Open());
                 $xml = $sr.ReadToEnd();
                 $sr.Close();
@@ -129,6 +129,12 @@ function Clean-ProcessedDocx($docxPath) {
                     $toRemove = @();
                     foreach ($o in $xd.SelectNodes("//c:Override", $ns)) {
                         $pn = $o.GetAttribute("PartName");
+                        $ctAttr = $o.GetAttribute("ContentType");
+                        if ($ctAttr -eq 'application/vnd.ms-word.document.macroEnabled.main+xml') {
+                            $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+                        } elseif ($ctAttr -eq 'application/vnd.ms-word.template.macroEnabledTemplate.main+xml') {
+                            $o.SetAttribute("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml");
+                        }
                         foreach ($d in $toDeleteNames) {
                             if ($pn -match [regex]::Escape([IO.Path]::GetFileName($d)) -or $pn -match 'customUI|vba|activeX') {
                                 $toRemove += $o;
@@ -139,7 +145,7 @@ function Clean-ProcessedDocx($docxPath) {
                     foreach ($o in $toRemove) {
                         $o.ParentNode.RemoveChild($o) | Out-Null;
                     }
-                    if ($toRemove.Count -gt 0) { $xml = $xd.OuterXml; }
+                    $xml = $xd.OuterXml;
                 } catch {}
                 if ($xml -ne $orig) {
                     $ct.Delete();
@@ -229,12 +235,43 @@ if ($Worker) {
                 $pres.Close();
             } else {
                 if (-not $word) { throw ("Chua khoi tao duoc Word COM: " + $wordErr); }
-                $doc = $word.Documents.Open($j.Src, $false, $true, $false);
-                if (-not $doc) { throw "Word khong mo duoc tep (Protected View, file dang mo, hoac tep loi/co mat khau)."; }
-                $doc.SaveAs2($j.Dst, 12);
-                $doc.Close($false);
-                if (-not (Test-Path $j.Dst)) { throw ("Word da luu nhung khong tim thay tep dich: " + $j.Dst); }
-                Clean-ProcessedDocx $j.Dst;
+                $doc = $null;
+                $openErr = "";
+                try {
+                    $doc = $word.Documents.Open($j.Src, $false, $true, $false);
+                } catch {
+                    $openErr = $_.Exception.Message;
+                }
+                if (-not $doc) {
+                    Add-Content -Encoding UTF8 $LogFile ("WARN|Word mo thuong that bai (" + $openErr + "), thu OpenAndRepair: " + $j.Src);
+                    $m = [Type]::Missing;
+                    try {
+                        $doc = $word.Documents.Open($j.Src, $false, $true, $false, $m, $m, $m, $m, $m, $m, $m, $false, $true, $m, $true);
+                    } catch {
+                        $openErr = $_.Exception.Message;
+                    }
+                }
+                if ($doc) {
+                    $saveFmt = if ([IO.Path]::GetExtension($j.Dst).ToLower() -eq ".dotx") { 14 } else { 12 };
+                    $doc.SaveAs2($j.Dst, $saveFmt);
+                    $doc.Close($false);
+                    if (-not (Test-Path $j.Dst)) { throw ("Word da luu nhung khong tim thay tep dich: " + $j.Dst); }
+                    Clean-ProcessedDocx $j.Dst;
+                } else {
+                    $hdr = New-Object byte[] 4;
+                    $fsHdr = [System.IO.File]::OpenRead($j.Src);
+                    $readN = $fsHdr.Read($hdr, 0, 4);
+                    $fsHdr.Close();
+                    $isZip = ($readN -ge 2 -and $hdr[0] -eq 0x50 -and $hdr[1] -eq 0x4B);
+                    if ($isZip) {
+                        Add-Content -Encoding UTF8 $LogFile ("WARN|Word COM khong mo duoc (" + $openErr + "), chuyen sang boc tach truc tiep cau truc ZIP/XML: " + $j.Src);
+                        Copy-Item -LiteralPath $j.Src -Destination $j.Dst -Force;
+                        Clean-ProcessedDocx $j.Dst;
+                    } else {
+                        $hexHdr = ($hdr[0..([Math]::Max(0, $readN - 1))] | ForEach-Object { $_.ToString("X2") }) -join " ";
+                        throw ("Word COM khong mo duoc (" + $openErr + ") va tep khong phai OOXML ZIP (header: " + $hexHdr + ").");
+                    }
+                }
             }
             Add-Content -Encoding UTF8 $LogFile ("OK|" + $j.Src + " -> " + $j.Dst);
         } catch {
